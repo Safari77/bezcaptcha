@@ -1,4 +1,7 @@
-#![allow(clippy::unwrap_used)]
+//! Criterion benchmarks for CAPTCHA image generation and token operations.
+
+#![expect(clippy::unwrap_used, reason = "benchmarks abort immediately if CAPTCHA generation fails")]
+
 use bezcaptcha::{
     AppState, Hardness, captcha::generate_path_captcha, create_captcha_token, verify_captcha_token,
 };
@@ -36,10 +39,10 @@ fn bench_token_operations(c: &mut Criterion) {
         });
     });
 
-    // Profile fast rejection of forged tokens (proves early rejection without mutex locks or heap allocation)
+    // Profile fast rejection of forged tokens (proves early rejection without mutex locks or heap allocation).
     let forged_token = format!(
-        "{:032x}:{}:{:064x}:{:064x}",
-        0xdeadbeef_u64, expires_at_unix, 0x1111_2222_u64, 0x3333_4444_u64
+        "{:032x}:{expires_at_unix}:{:064x}:{:064x}",
+        0xdeadbeef_u64, 0x1111_2222_u64, 0x3333_4444_u64
     );
 
     group.bench_function("verify_forged_token_rejection", |b| {
@@ -53,7 +56,7 @@ fn bench_token_operations(c: &mut Criterion) {
         });
     });
 
-    // Profile valid token verification using iter_batched to provide a fresh, unspent token per iteration
+    // Profile valid token verification using iter_batched to provide a fresh, unspent token per iteration.
     group.bench_function("verify_valid_token_success", |b| {
         b.iter_batched(
             || create_captcha_token("73B49E", expires_at_unix, &secret, hardness),

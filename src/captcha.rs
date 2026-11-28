@@ -1,7 +1,9 @@
-#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+//! Path-tracing CAPTCHA generation using arc-length resampled cubic Bézier curves,
+//! harmonic Fourier jitter, 3D bridge weaves, and `skrifa`-backed glyph rendering.
+
 use std::{f32::consts::PI, fmt, str::FromStr};
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use image::{Rgb, RgbImage};
 use imageproc::{
     drawing::{draw_antialiased_line_segment_mut, draw_filled_circle_mut},
@@ -9,6 +11,11 @@ use imageproc::{
 };
 use rand::{Rng, RngExt, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
+use skrifa::{
+    FontRef, MetadataProvider,
+    instance::{LocationRef, Size},
+    outline::{DrawSettings, OutlinePen},
+};
 use zenwebp::{EncodeRequest, LosslessConfig, PixelLayout};
 
 // === Configurable tuning constants for Hardness::Hard ===
@@ -18,39 +25,37 @@ use zenwebp::{EncodeRequest, LosslessConfig, PixelLayout};
 /// Number of genuine left-side origin ports generated for [`Hardness::Hard`].
 ///
 /// Supported range: `4..=6` (with remaining capacity up to 8 used for decoy ports).
-pub const HARD_LEFT_PORTS: usize = 4; // Supported: 4..=6 real left-side options (plus decoy left ports up to 8)
+pub const HARD_LEFT_PORTS: usize = 4;
 
-/// Number of right-side destination ports (labeled `A..=H`) generated for [`Hardness::Hard`].
+/// Number of right-side destination ports generated for [`Hardness::Hard`].
 ///
 /// Supported range: `6..=8`.
-pub const HARD_RIGHT_PORTS: usize = 6; // Supported: 6..=8 right-side options (A..=H)
+pub const HARD_RIGHT_PORTS: usize = 6;
 
 /// Number of sequential alphanumeric badges placed along each traced wire for [`Hardness::Hard`].
 ///
 /// Supported range: `1..=3`.
-pub const HARD_BADGES_PER_WIRE: usize = 3; // Supported: 1..=3 sequential digits along each bezier
+pub const HARD_BADGES_PER_WIRE: usize = 3;
 
 /// Number of wires the user is prompted to trace for [`Hardness::Hard`].
 ///
 /// Supported range: `2..=3` (must not exceed [`HARD_LEFT_PORTS`]).
-pub const HARD_QUERIED_WIRES: usize = 2; // Supported: 2..=3 wires to trace
-
-// 0..10 random value is added to these:
+pub const HARD_QUERIED_WIRES: usize = 2;
 
 /// Base number of background decoy micro-strokes rendered for [`Hardness::Easy`].
 ///
-/// A random jitter of `0..10` is added at runtime.
-pub const EASY_BG_MICRO_STROKES: usize = 24; // Background micro-strokes for Hardness::Easy
+/// A random jitter of `0..=10` is added at runtime.
+pub const EASY_BG_MICRO_STROKES: usize = 24;
 
 /// Base number of background decoy micro-strokes rendered for [`Hardness::Medium`].
 ///
-/// A random jitter of `0..10` is added at runtime.
-pub const MEDIUM_BG_MICRO_STROKES: usize = 40; // Background micro-strokes for Hardness::Medium
+/// A random jitter of `0..=10` is added at runtime.
+pub const MEDIUM_BG_MICRO_STROKES: usize = 40;
 
 /// Base number of background decoy micro-strokes rendered for [`Hardness::Hard`].
 ///
-/// A random jitter of `0..10` is added at runtime.
-pub const HARD_BG_MICRO_STROKES: usize = 70; // Background micro-strokes for Hardness::Hard
+/// A random jitter of `0..=10` is added at runtime.
+pub const HARD_BG_MICRO_STROKES: usize = 70;
 
 // === Configurable tuning constants for underpass swerves & background micro-strokes (decoys) ===
 const MAX_SWERVE_AMP: f32 = 8.0; // Peak dipole scale (actual px shift is ~0.51 * MAX_SWERVE_AMP)
@@ -64,17 +69,39 @@ const BASE32_ALPHABET: [&str; 32] = [
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "B", "C", "d", "e", "F", "G", "h", "J", "K",
     "m", "n", "P", "q", "r", "S", "t", "u", "V", "W", "X", "y", "Z",
 ];
+const BASE32_ALPHABET_STR: &str = "0123456789BCdeFGhJKmnPqrStuVWXyZ";
 
 const LEFT_PORT_LABELS: [&str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"];
+
+const EMBEDDED_FONT_DATA: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/minimal.ttf"));
 
 const _: () = assert!(HARD_LEFT_PORTS >= 3 && HARD_LEFT_PORTS <= 6);
 const _: () = assert!(HARD_RIGHT_PORTS >= 4 && HARD_RIGHT_PORTS <= 8);
 const _: () = assert!(HARD_BADGES_PER_WIRE >= 1 && HARD_BADGES_PER_WIRE <= 3);
 const _: () = assert!(HARD_QUERIED_WIRES >= 2 && HARD_QUERIED_WIRES <= 3);
 const _: () = assert!(HARD_QUERIED_WIRES <= HARD_LEFT_PORTS);
+const _: () = assert!(BASE32_ALPHABET_STR.len() == BASE32_ALPHABET.len());
 
-/// Configurable difficulty levels for the path-tracing CAPTCHA
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Error returned when parsing a [`Hardness`] value from a string fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("invalid hardness level (expected: easy/1, medium/2, or hard/3)")]
+pub struct ParseHardnessError;
+
+/// Error returned when CAPTCHA generation or image encoding fails.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CaptchaError {
+    /// The embedded TrueType font could not be parsed.
+    #[error("failed to load embedded font")]
+    FontLoad(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// Encoding the rendered CAPTCHA image to WebP failed.
+    #[error("failed to encode WebP image")]
+    WebpEncode(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// Configurable difficulty levels for the path-tracing CAPTCHA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Hardness {
     /// Easiest level: 4 real wires (0 decoys) connecting into 4 right ports, 1 dead-end wire,
@@ -83,14 +110,15 @@ pub enum Hardness {
     /// Intermediate level: 3 real wires and 3 decoy wires connecting into 6 right ports,
     /// 2 dead-end wires, 2 badges per wire, and 2 queried wires.
     Medium,
-    /// Hardest level: dynamically configured via `HARD_*` tuning constants (e.g., [`HARD_LEFT_PORTS`],
+    /// Hardest level: configured via `HARD_*` tuning constants ([`HARD_LEFT_PORTS`],
     /// [`HARD_RIGHT_PORTS`], [`HARD_BADGES_PER_WIRE`], and [`HARD_QUERIED_WIRES`]).
     #[default]
     Hard,
 }
 
 impl Hardness {
-    /// Returns `(real_wires, decoy_wires, total_right_ports)` for this hardness level
+    /// Returns `(real_wires, decoy_wires, total_right_ports)` for this hardness level.
+    #[must_use]
     pub const fn params(self) -> (usize, usize, usize) {
         match self {
             Self::Easy => (4, 0, 4),
@@ -106,16 +134,17 @@ impl Hardness {
         }
     }
 
-    /// Returns the number of dead-end wires originating from valid/decoy left ports that terminate mid-canvas
+    /// Returns the number of dead-end wires originating from left ports that terminate mid-canvas.
+    #[must_use]
     pub const fn dead_end_wires(self) -> usize {
         match self {
             Self::Easy => 1,
-            Self::Medium => 2,
-            Self::Hard => 2,
+            Self::Medium | Self::Hard => 2,
         }
     }
 
-    /// Returns the number of background curved micro-strokes for this hardness level
+    /// Returns the base number of background curved micro-strokes for this hardness level.
+    #[must_use]
     pub const fn bg_micro_strokes(self) -> usize {
         match self {
             Self::Easy => EASY_BG_MICRO_STROKES,
@@ -124,7 +153,8 @@ impl Hardness {
         }
     }
 
-    /// Returns `(queried_wires_count, badges_per_wire, extra_arc_decoy_badges)`
+    /// Returns `(queried_wires_count, badges_per_wire, extra_arc_decoy_badges)`.
+    #[must_use]
     pub const fn query_config(self) -> (usize, usize, usize) {
         match self {
             Self::Easy => (2, 1, 2),
@@ -132,7 +162,7 @@ impl Hardness {
             Self::Hard => {
                 let (real, decoys, _) = self.params();
                 let on_wire_badges = (real + decoys) * HARD_BADGES_PER_WIRE;
-                // Auto-tune extra decoy numbers on random arcs so the field stays rich without crowding
+                // Auto-tune extra decoy numbers on random arcs so the field stays rich without crowding.
                 let extra = if on_wire_badges <= 8 {
                     12
                 } else if on_wire_badges <= 12 {
@@ -145,6 +175,8 @@ impl Hardness {
         }
     }
 
+    /// Returns the canonical lowercase name of this hardness level.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Easy => "easy",
@@ -166,8 +198,7 @@ impl fmt::Display for Hardness {
                 let (queried, badges_per_wire, _) = self.query_config();
                 write!(
                     f,
-                    "hard ({} wires into {} right ports, {} decoys, {} queried, {} badges/wire)",
-                    real, right, decoys, queried, badges_per_wire
+                    "hard ({real} wires into {right} right ports, {decoys} decoys, {queried} queried, {badges_per_wire} badges/wire)",
                 )
             }
         }
@@ -175,22 +206,26 @@ impl fmt::Display for Hardness {
 }
 
 impl FromStr for Hardness {
-    type Err = &'static str;
+    type Err = ParseHardnessError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "easy" | "1" | "e" | "low" => Ok(Self::Easy),
             "medium" | "med" | "2" | "m" | "normal" => Ok(Self::Medium),
             "hard" | "3" | "h" | "high" => Ok(Self::Hard),
-            _ => Err("Invalid hardness level (expected: easy/1, medium/2, or hard/3)"),
+            _ => Err(ParseHardnessError),
         }
     }
 }
 
-#[derive(Clone)]
+/// Generated CAPTCHA challenge image, user prompt, and expected solution.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptchaChallenge {
+    /// Lossless WebP-encoded challenge image bytes.
     pub webp_bytes: Vec<u8>,
+    /// Human-readable instructions identifying which wires to trace.
     pub prompt: String,
+    /// Expected answer string (waypoint characters followed by right-port label per queried wire).
     pub correct_answer: String,
 }
 
@@ -203,7 +238,7 @@ struct SamplePoint {
     arc_len: f32,
 }
 
-// Lightweight stack-allocated coarse sample for fast O(1)-allocation rejection sampling
+// Lightweight stack-allocated coarse sample for fast O(1)-allocation rejection sampling.
 const COARSE_STEPS: usize = 48;
 
 #[derive(Clone, Copy, Default)]
@@ -212,6 +247,107 @@ struct CoarsePoint {
     y: f32,
     tx: f32, // Unit tangent X
     ty: f32, // Unit tangent Y
+}
+
+#[derive(Clone, Copy)]
+struct CubicBezier {
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+}
+
+impl CubicBezier {
+    #[inline]
+    fn eval(self, t: f32) -> (f32, f32) {
+        let u = 1.0 - t;
+        let tt = t * t;
+        let uu = u * u;
+        let uuu = uu * u;
+        let ttt = tt * t;
+
+        let x =
+            uuu * self.p0.0 + 3.0 * uu * t * self.p1.0 + 3.0 * u * tt * self.p2.0 + ttt * self.p3.0;
+        let y =
+            uuu * self.p0.1 + 3.0 * uu * t * self.p1.1 + 3.0 * u * tt * self.p2.1 + ttt * self.p3.1;
+        (x, y)
+    }
+
+    #[inline]
+    fn derivative(self, t: f32) -> (f32, f32) {
+        let u = 1.0 - t;
+        let dx = 3.0 * u * u * (self.p1.0 - self.p0.0)
+            + 6.0 * u * t * (self.p2.0 - self.p1.0)
+            + 3.0 * t * t * (self.p3.0 - self.p2.0);
+        let dy = 3.0 * u * u * (self.p1.1 - self.p0.1)
+            + 6.0 * u * t * (self.p2.1 - self.p1.1)
+            + 3.0 * t * t * (self.p3.1 - self.p2.1);
+        (dx, dy)
+    }
+
+    // Evaluates 49 coarse points and unit tangents on the stack (no trig, no heap allocation).
+    fn eval_coarse(self) -> [CoarsePoint; COARSE_STEPS + 1] {
+        let inv = 1.0 / (COARSE_STEPS as f32);
+        std::array::from_fn(|i| {
+            let t = (i as f32) * inv;
+            let (x, y) = self.eval(t);
+            let (dx, dy) = self.derivative(t);
+            let inv_len = 1.0 / fast_len(dx, dy).max(1e-5);
+            CoarsePoint { x, y, tx: dx * inv_len, ty: dy * inv_len }
+        })
+    }
+
+    // Resamples this curve into equidistant points along true pixel arc length and applies
+    // harmonic normal-vector orientation jitter.
+    fn sample_by_arc_length<R: Rng>(self, step_px: f32, rng: &mut R) -> Vec<SamplePoint> {
+        const FINE_STEPS: usize = 2000;
+        let mut samples = Vec::with_capacity(600);
+        let mut prev = self.p0;
+        let mut total_len = 0.0;
+        let mut next_emit = 0.0;
+
+        let (dx0, dy0) = self.derivative(0.0);
+        let norm0 = fast_len(dx0, dy0).max(1e-5);
+        samples.push(SamplePoint {
+            x: self.p0.0,
+            y: self.p0.1,
+            nx: -dy0 / norm0,
+            ny: dx0 / norm0,
+            arc_len: 0.0,
+        });
+
+        for i in 1..=FINE_STEPS {
+            let t = i as f32 / FINE_STEPS as f32;
+            let curr = self.eval(t);
+            let seg_len = fast_len(curr.0 - prev.0, curr.1 - prev.1);
+            total_len += seg_len;
+
+            if total_len >= next_emit {
+                let (dx, dy) = self.derivative(t);
+                let norm = fast_len(dx, dy).max(1e-5);
+                samples.push(SamplePoint {
+                    x: curr.0,
+                    y: curr.1,
+                    nx: -dy / norm,
+                    ny: dx / norm,
+                    arc_len: total_len,
+                });
+                next_emit += step_px;
+            }
+            prev = curr;
+        }
+
+        // Apply continuous multi-frequency normal perturbation.
+        let jitter = HarmonicJitter::random(rng);
+        for pt in &mut samples {
+            let offset = jitter.eval(pt.arc_len, total_len);
+            pt.x += pt.nx * offset;
+            pt.y += pt.ny * offset;
+        }
+
+        recompute_arc_lengths(&mut samples);
+        samples
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -224,19 +360,92 @@ struct BadgePlacement {
     digit: &'static str,
 }
 
-#[inline(always)]
+#[derive(Clone, Copy)]
+struct CanvasBounds {
+    width: u32,
+    height: u32,
+    padding: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PortLayout {
+    count: usize,
+    height: f32,
+    v_pad: f32,
+    base_x: f32,
+    x_jitter: f32,
+}
+
+#[derive(Clone, Copy)]
+struct GlyphSpec<'a> {
+    text: &'a str,
+    center: (i32, i32),
+    base_px_scale: f32,
+    tangent_angle: f32,
+    fg_color: Rgb<u8>,
+}
+
+struct SymbolPool<'a> {
+    symbols: &'a [&'static str],
+    cursor: usize,
+}
+
+impl<'a> SymbolPool<'a> {
+    const fn new(symbols: &'a [&'static str]) -> Self {
+        Self { symbols, cursor: 0 }
+    }
+
+    // Picks a character from the shuffled pool, consuming each unique character once before wrapping.
+    // Because `BASE32_ALPHABET` has 32 unique characters and right ports + wire badges <= 32,
+    // every character in the correct answer is guaranteed to be unique.
+    fn pick_non_clashing<R: Rng>(
+        &mut self,
+        x: f32,
+        y: f32,
+        existing: &[BadgePlacement],
+        rng: &mut R,
+    ) -> &'static str {
+        const MIN_SAME_DIGIT_DIST_SQ: f32 = 52.0 * 52.0;
+        let pool_len = self.symbols.len();
+        if pool_len == 0 {
+            return "0";
+        }
+        if let Some(&unique_char) = self.symbols.get(self.cursor) {
+            self.cursor += 1;
+            return unique_char;
+        }
+        for attempt in 0..pool_len {
+            let Some(&candidate) = self.symbols.get((self.cursor + attempt) % pool_len) else {
+                continue;
+            };
+            let clash = existing.iter().any(|b| {
+                b.digit == candidate
+                    && dist_sq(x, y, b.x as f32, b.y as f32) < MIN_SAME_DIGIT_DIST_SQ
+            });
+            if !clash {
+                self.cursor += attempt + 1;
+                return candidate;
+            }
+        }
+        let fallback = self.symbols.get(rng.random_range(0..pool_len)).copied().unwrap_or("0");
+        self.cursor += 1;
+        fallback
+    }
+}
+
+#[inline]
 fn dist_sq(x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     let dx = x1 - x2;
     let dy = y1 - y2;
     dx * dx + dy * dy
 }
 
-#[inline(always)]
+#[inline]
 fn fast_len(dx: f32, dy: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-// Continuous stroke weight modulation parameters along a curve's arc length
+// Continuous stroke weight modulation parameters along a curve's arc length.
 #[derive(Clone, Copy)]
 struct StrokeModulation {
     base_radius: f32,
@@ -261,7 +470,7 @@ impl StrokeModulation {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn radius_at(&self, s: f32) -> f32 {
         let w1 = self.amp1 * (self.freq1 * s + self.phase1).sin();
         let w2 = self.amp2 * (self.freq2 * s + self.phase2).cos();
@@ -275,13 +484,13 @@ fn draw_modulated_segment_mut(
     img: &mut RgbImage,
     p0: (f32, f32),
     p1: (f32, f32),
-    nx: f32,
-    ny: f32,
+    normal: (f32, f32),
     radius: f32,
     color: Rgb<u8>,
 ) {
+    let (nx, ny) = normal;
     let r = radius.clamp(0.4, 2.0);
-    // Center core stroke
+    // Center core stroke.
     draw_antialiased_line_segment_mut(
         img,
         (p0.0.round() as i32, p0.1.round() as i32),
@@ -290,11 +499,11 @@ fn draw_modulated_segment_mut(
         interpolate,
     );
 
-    // Continually modulate lateral offsets along the local normal vector
+    // Continually modulate lateral offsets along the local normal vector.
     let steps = (r * 2.0).ceil() as i32;
+    let inv_steps = 1.0 / (steps as f32).max(1.0);
     for k in 1..=steps {
-        let frac = (k as f32) / (steps as f32).max(1.0);
-        let offset = r * frac;
+        let offset = r * (k as f32) * inv_steps;
         for sign in [-1.0_f32, 1.0_f32] {
             let ox = nx * offset * sign;
             let oy = ny * offset * sign;
@@ -309,137 +518,304 @@ fn draw_modulated_segment_mut(
     }
 }
 
-// Renders a single glyph with continuous scale jitter, affine shear (+/- 15 deg),
-// and subtle rotation (+/- 10 deg relative to a damped tangent angle) using inverse-mapped bilinear sampling.
-fn draw_distorted_glyph_mut<R: Rng>(
-    img: &mut RgbImage,
-    font: &FontRef<'_>,
-    text: &str,
-    center_x: i32,
-    center_y: i32,
-    base_px_scale: f32,
-    tangent_angle: f32,
-    fg_color: Rgb<u8>,
-    rng: &mut R,
-) {
-    let Some(ch) = text.chars().next() else {
-        return;
-    };
+#[derive(Clone, Copy)]
+enum OutlineSegment {
+    Line(Point, Point),
+    Quad(Point, Point, Point),
+    Cubic(Point, Point, Point, Point),
+}
 
-    // Keep scale variation tight and biased slightly upward so small lowercase glyphs stay legible
-    let scale_jitter = rng.random_range(0.95..1.12);
-    let scaled_font = font.as_scaled(PxScale::from(base_px_scale * scale_jitter));
-    let glyph_id = scaled_font.glyph_id(ch);
-    let glyph = glyph_id.with_scale(PxScale::from(base_px_scale * scale_jitter));
+// Collects skrifa outline commands in Y-down image space while tracking tight control-point bounds.
+#[derive(Default)]
+struct OutlineCollector {
+    curves: Vec<OutlineSegment>,
+    last: Point,
+    last_move: Option<Point>,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    has_points: bool,
+}
 
-    let Some(outlined) = font.outline_glyph(glyph) else {
-        return;
-    };
-    let bounds = outlined.px_bounds();
-    let gw = (bounds.width().ceil() as i32).max(1);
-    let gh = (bounds.height().ceil() as i32).max(1);
+impl OutlineCollector {
+    fn reset(&mut self) {
+        self.curves.clear();
+        self.last = point(0.0, 0.0);
+        self.last_move = None;
+        self.min_x = f32::INFINITY;
+        self.min_y = f32::INFINITY;
+        self.max_x = f32::NEG_INFINITY;
+        self.max_y = f32::NEG_INFINITY;
+        self.has_points = false;
+    }
 
-    let mut alpha_buf = vec![0.0_f32; (gw * gh) as usize];
-    outlined.draw(|x, y, c| {
-        let idx = (y as i32 * gw + x as i32) as usize;
-        if let Some(slot) = alpha_buf.get_mut(idx) {
-            *slot = c.clamp(0.0, 1.0);
+    #[inline]
+    fn include_point(&mut self, p: Point) {
+        self.min_x = self.min_x.min(p.x);
+        self.min_y = self.min_y.min(p.y);
+        self.max_x = self.max_x.max(p.x);
+        self.max_y = self.max_y.max(p.y);
+        self.has_points = true;
+    }
+
+    fn finish(&mut self) {
+        // Close any contour that ended without an explicit `close` command.
+        self.close();
+    }
+}
+
+impl OutlinePen for OutlineCollector {
+    fn move_to(&mut self, x: f32, y: f32) {
+        if self.last_move.is_some() {
+            self.close();
         }
-    });
-
-    // Keep text upright for human readability while gently hinting the wire tangent
-    let mut base_ang = tangent_angle;
-    if base_ang > PI * 0.5 {
-        base_ang -= PI;
-    } else if base_ang < -PI * 0.5 {
-        base_ang += PI;
+        // Flip Y from font coordinates (Y-up) into image coordinates (Y-down).
+        let p = point(x, -y);
+        self.include_point(p);
+        self.last = p;
+        self.last_move = Some(p);
     }
 
-    // Apply mild random rotation (+/- 10 deg) and heavily damped tangent influence
-    let rot_deg = rng.random_range(-10.0_f32..=10.0_f32);
-    let theta = (base_ang * 0.22).clamp(-0.18, 0.18) + rot_deg.to_radians();
-    let (sin_t, cos_t) = theta.sin_cos();
-
-    // Apply random glyph shearing (+/- 15 deg horizontal affine shear, minimal vertical shear)
-    let shear_x = rng.random_range(-15.0_f32..=15.0_f32).to_radians().tan();
-    let shear_y = rng.random_range(-5.0_f32..=5.0_f32).to_radians().tan();
-
-    // Forward affine matrix M = R(theta) * Shear(shx, shy)
-    // [ m00  m01 ] = [ cos_t  -sin_t ] [ 1      shear_x ]
-    // [ m10  m11 ]   [ sin_t   cos_t ] [ shear_y  1     ]
-    let m00 = cos_t - sin_t * shear_y;
-    let m01 = cos_t * shear_x - sin_t;
-    let m10 = sin_t + cos_t * shear_y;
-    let m11 = sin_t * shear_x + cos_t;
-
-    let det = m00 * m11 - m01 * m10;
-    if det.abs() < 1e-4 {
-        return;
+    fn line_to(&mut self, x: f32, y: f32) {
+        let p1 = point(x, -y);
+        self.include_point(p1);
+        self.curves.push(OutlineSegment::Line(self.last, p1));
+        self.last = p1;
     }
-    let inv_det = 1.0 / det;
-    let inv00 = m11 * inv_det;
-    let inv01 = -m01 * inv_det;
-    let inv10 = -m10 * inv_det;
-    let inv11 = m00 * inv_det;
 
-    let half_w = 0.5 * (gw as f32);
-    let half_h = 0.5 * (gh as f32);
-    let pad = (half_w.max(half_h) * 1.65).ceil() as i32 + 2;
-    let (img_w, img_h) = (img.width() as i32, img.height() as i32);
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        let p1 = point(cx0, -cy0);
+        let p2 = point(x, -y);
+        self.include_point(p1);
+        self.include_point(p2);
+        self.curves.push(OutlineSegment::Quad(self.last, p1, p2));
+        self.last = p2;
+    }
 
-    // Light glyphs on a dark circle require gamma boost to prevent dark background bleed from thinning strokes
-    let is_light_fg = fg_color.0[0] > 128;
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        let p1 = point(cx0, -cy0);
+        let p2 = point(cx1, -cy1);
+        let p3 = point(x, -y);
+        self.include_point(p1);
+        self.include_point(p2);
+        self.include_point(p3);
+        self.curves.push(OutlineSegment::Cubic(self.last, p1, p2, p3));
+        self.last = p3;
+    }
 
-    for dy in -pad..=pad {
-        for dx in -pad..=pad {
-            let px = center_x + dx;
+    fn close(&mut self) {
+        if let Some(start) = self.last_move.take() {
+            self.curves.push(OutlineSegment::Line(self.last, start));
+            self.last = start;
+        }
+    }
+}
+
+// Reusable skrifa + ab_glyph_rasterizer renderer that avoids per-glyph heap allocations.
+struct GlyphRenderer<'a> {
+    font: FontRef<'a>,
+    // Converts full font height (ascent - descent) in pixels into skrifa ppem (units_per_em).
+    px_height_to_ppem: f32,
+    collector: OutlineCollector,
+    rasterizer: Rasterizer,
+    alpha_buf: Vec<f32>,
+}
+
+impl<'a> GlyphRenderer<'a> {
+    fn new(font_data: &'a [u8]) -> Result<Self, CaptchaError> {
+        let font = FontRef::new(font_data).map_err(|err| CaptchaError::FontLoad(Box::new(err)))?;
+        let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+        let height_unscaled = metrics.ascent - metrics.descent;
+        let px_height_to_ppem = if height_unscaled > 0.0 && metrics.units_per_em > 0 {
+            f32::from(metrics.units_per_em) / height_unscaled
+        } else {
+            1.0
+        };
+
+        Ok(Self {
+            font,
+            px_height_to_ppem,
+            collector: OutlineCollector::default(),
+            rasterizer: Rasterizer::new(1, 1),
+            alpha_buf: Vec::with_capacity(32 * 32),
+        })
+    }
+
+    // Rasterizes a single glyph into `self.alpha_buf` and returns its `(width, height)` in pixels.
+    fn rasterize_char(&mut self, ch: char, px_height: f32) -> Option<(usize, usize)> {
+        let glyph_id = self.font.charmap().map(ch)?;
+        let outline_glyph = self.font.outline_glyphs().get(glyph_id)?;
+
+        self.collector.reset();
+        let ppem = px_height * self.px_height_to_ppem;
+        let settings = DrawSettings::unhinted(Size::new(ppem), LocationRef::default());
+        outline_glyph.draw(settings, &mut self.collector).ok()?;
+        self.collector.finish();
+
+        if !self.collector.has_points {
+            return None;
+        }
+
+        let min_x = self.collector.min_x.floor();
+        let min_y = self.collector.min_y.floor();
+        let max_x = self.collector.max_x.ceil();
+        let max_y = self.collector.max_y.ceil();
+
+        let gw = ((max_x - min_x).max(1.0)) as usize;
+        let gh = ((max_y - min_y).max(1.0)) as usize;
+
+        self.rasterizer.reset(gw, gh);
+        let shift = |p: Point| point(p.x - min_x, p.y - min_y);
+        for &seg in &self.collector.curves {
+            match seg {
+                OutlineSegment::Line(p0, p1) => {
+                    self.rasterizer.draw_line(shift(p0), shift(p1));
+                }
+                OutlineSegment::Quad(p0, p1, p2) => {
+                    self.rasterizer.draw_quad(shift(p0), shift(p1), shift(p2));
+                }
+                OutlineSegment::Cubic(p0, p1, p2, p3) => {
+                    self.rasterizer.draw_cubic(shift(p0), shift(p1), shift(p2), shift(p3));
+                }
+            }
+        }
+
+        let pixel_count = gw.checked_mul(gh)?;
+        self.alpha_buf.clear();
+        self.alpha_buf.resize(pixel_count, 0.0);
+        self.rasterizer.for_each_pixel(|idx, cov| {
+            if let Some(slot) = self.alpha_buf.get_mut(idx) {
+                *slot = cov.clamp(0.0, 1.0);
+            }
+        });
+
+        Some((gw, gh))
+    }
+
+    // Renders a single glyph with continuous scale jitter, affine shear (+/- 15 deg),
+    // and subtle rotation (+/- 10 deg relative to a damped tangent angle) using inverse-mapped bilinear sampling.
+    fn draw_distorted_glyph_mut<R: Rng>(
+        &mut self,
+        img: &mut RgbImage,
+        spec: GlyphSpec<'_>,
+        rng: &mut R,
+    ) {
+        let Some(ch) = spec.text.chars().next() else {
+            return;
+        };
+
+        // Keep scale variation tight and biased slightly upward so small lowercase glyphs stay legible.
+        let scale_jitter = rng.random_range(0.95..1.12);
+        let Some((gw_usize, gh_usize)) = self.rasterize_char(ch, spec.base_px_scale * scale_jitter)
+        else {
+            return;
+        };
+        let (Ok(gw), Ok(gh)) = (i32::try_from(gw_usize), i32::try_from(gh_usize)) else {
+            return;
+        };
+
+        // Keep text upright for human readability while gently hinting the wire tangent.
+        let mut base_ang = spec.tangent_angle;
+        if base_ang > PI * 0.5 {
+            base_ang -= PI;
+        } else if base_ang < -PI * 0.5 {
+            base_ang += PI;
+        }
+
+        // Apply mild random rotation (+/- 10 deg) and heavily damped tangent influence.
+        let rot_deg = rng.random_range(-10.0_f32..=10.0_f32);
+        let theta = (base_ang * 0.22).clamp(-0.18, 0.18) + rot_deg.to_radians();
+        let (sin_t, cos_t) = theta.sin_cos();
+
+        // Apply random glyph shearing (+/- 15 deg horizontal affine shear, minimal vertical shear).
+        let shear_x = rng.random_range(-15.0_f32..=15.0_f32).to_radians().tan();
+        let shear_y = rng.random_range(-5.0_f32..=5.0_f32).to_radians().tan();
+
+        // Forward affine matrix M = R(theta) * Shear(shx, shy)
+        // [ m00  m01 ] = [ cos_t  -sin_t ] [ 1      shear_x ]
+        // [ m10  m11 ]   [ sin_t   cos_t ] [ shear_y  1     ]
+        let m00 = cos_t - sin_t * shear_y;
+        let m01 = cos_t * shear_x - sin_t;
+        let m10 = sin_t + cos_t * shear_y;
+        let m11 = sin_t * shear_x + cos_t;
+
+        let det = m00 * m11 - m01 * m10;
+        if det.abs() < 1e-4 {
+            return;
+        }
+        let inv_det = 1.0 / det;
+        let inv00 = m11 * inv_det;
+        let inv01 = -m01 * inv_det;
+        let inv10 = -m10 * inv_det;
+        let inv11 = m00 * inv_det;
+
+        let half_w = 0.5 * (gw as f32);
+        let half_h = 0.5 * (gh as f32);
+        let pad = (half_w.max(half_h) * 1.65).ceil() as i32 + 2;
+        let (img_w, img_h) = (img.width() as i32, img.height() as i32);
+        let (center_x, center_y) = spec.center;
+
+        // Light glyphs on a dark circle require gamma boost to prevent dark background bleed from thinning strokes.
+        let is_light_fg = spec.fg_color.0[0] > 128;
+
+        for dy in -pad..=pad {
             let py = center_y + dy;
-            if px < 0 || px >= img_w || py < 0 || py >= img_h {
+            if py < 0 || py >= img_h {
                 continue;
             }
-
-            // Map destination offset (dx, dy) back into source glyph space (sx, sy)
-            let rx = dx as f32;
             let ry = dy as f32;
-            let sx = inv00 * rx + inv01 * ry + half_w;
-            let sy = inv10 * rx + inv11 * ry + half_h;
 
-            if sx < 0.0 || sx >= (gw - 1) as f32 || sy < 0.0 || sy >= (gh - 1) as f32 {
-                continue;
-            }
+            for dx in -pad..=pad {
+                let px = center_x + dx;
+                if px < 0 || px >= img_w {
+                    continue;
+                }
 
-            // Bilinear interpolation of glyph coverage
-            let x0 = sx.floor() as i32;
-            let y0 = sy.floor() as i32;
-            let fx = sx - (x0 as f32);
-            let fy = sy - (y0 as f32);
+                // Map destination offset (dx, dy) back into source glyph space (sx, sy).
+                let rx = dx as f32;
+                let sx = inv00 * rx + inv01 * ry + half_w;
+                let sy = inv10 * rx + inv11 * ry + half_h;
 
-            let c00 = alpha_buf.get((y0 * gw + x0) as usize).copied().unwrap_or(0.0);
-            let c10 = alpha_buf.get((y0 * gw + (x0 + 1)) as usize).copied().unwrap_or(0.0);
-            let c01 = alpha_buf.get(((y0 + 1) * gw + x0) as usize).copied().unwrap_or(0.0);
-            let c11 = alpha_buf.get(((y0 + 1) * gw + (x0 + 1)) as usize).copied().unwrap_or(0.0);
+                if sx < 0.0 || sx >= (gw - 1) as f32 || sy < 0.0 || sy >= (gh - 1) as f32 {
+                    continue;
+                }
 
-            let c0 = c00 + fx * (c10 - c00);
-            let c1 = c01 + fx * (c11 - c01);
-            let raw_cov = (c0 + fy * (c1 - c0)).clamp(0.0, 1.0);
+                // Bilinear interpolation of glyph coverage.
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let fx = sx - (x0 as f32);
+                let fy = sy - (y0 as f32);
 
-            // Boost coverage curve so thin features (like lowercase 'r') stay bold, especially on dark halos
-            let coverage = if is_light_fg {
-                (raw_cov.powf(0.62) * 1.25).clamp(0.0, 1.0)
-            } else {
-                (raw_cov.powf(0.82) * 1.10).clamp(0.0, 1.0)
-            };
+                let row0 = y0 * gw_usize + x0;
+                let row1 = row0 + gw_usize;
+                let c00 = self.alpha_buf.get(row0).copied().unwrap_or(0.0);
+                let c10 = self.alpha_buf.get(row0 + 1).copied().unwrap_or(0.0);
+                let c01 = self.alpha_buf.get(row1).copied().unwrap_or(0.0);
+                let c11 = self.alpha_buf.get(row1 + 1).copied().unwrap_or(0.0);
 
-            if coverage > 0.02 {
-                let dst = *img.get_pixel(px as u32, py as u32);
-                let blended = interpolate(fg_color, dst, coverage);
-                img.put_pixel(px as u32, py as u32, blended);
+                let c0 = c00 + fx * (c10 - c00);
+                let c1 = c01 + fx * (c11 - c01);
+                let raw_cov = (c0 + fy * (c1 - c0)).clamp(0.0, 1.0);
+
+                // Boost coverage curve so thin features (like lowercase 'r') stay bold, especially on dark halos.
+                let coverage = if is_light_fg {
+                    (raw_cov.powf(0.62) * 1.25).clamp(0.0, 1.0)
+                } else {
+                    (raw_cov.powf(0.82) * 1.10).clamp(0.0, 1.0)
+                };
+
+                if coverage > 0.02 {
+                    let dst = *img.get_pixel(px as u32, py as u32);
+                    let blended = interpolate(spec.fg_color, dst, coverage);
+                    img.put_pixel(px as u32, py as u32, blended);
+                }
             }
         }
     }
 }
 
-// Multi-frequency Fourier parameters for continuous normal-vector orientation jitter
+// Multi-frequency Fourier parameters for continuous normal-vector orientation jitter.
 struct HarmonicJitter {
     amps: [f32; 3],
     freqs: [f32; 3],
@@ -449,13 +825,13 @@ struct HarmonicJitter {
 impl HarmonicJitter {
     fn random<R: Rng>(rng: &mut R) -> Self {
         Self {
-            // Amplitudes kept small (1.0px to 2.8px) so macroscopic shape stays readable
+            // Amplitudes kept small (1.0px to 2.8px) so macroscopic shape stays readable.
             amps: [
                 rng.random_range(2.0..2.8),
                 rng.random_range(1.4..2.1),
                 rng.random_range(1.0..1.6),
             ],
-            // Incommensurate spatial frequencies (wavelengths ~75px, ~38px, and ~22px)
+            // Incommensurate spatial frequencies (wavelengths ~75px, ~38px, and ~22px).
             freqs: [
                 rng.random_range(0.075..0.095),
                 rng.random_range(0.155..0.185),
@@ -469,12 +845,12 @@ impl HarmonicJitter {
         }
     }
 
-    // Evaluates normal displacement at arc length s along a wire of total length total_len
+    // Evaluates normal displacement at arc length s along a wire of total length total_len.
     fn eval(&self, s: f32, total_len: f32) -> f32 {
         if total_len <= 1.0 {
             return 0.0;
         }
-        // Smooth sin^2 window pins jitter to 0.0 at both port endpoints (s = 0 and s = total_len)
+        // Smooth sin^2 window pins jitter to 0.0 at both port endpoints (s = 0 and s = total_len).
         let envelope = (PI * (s / total_len).clamp(0.0, 1.0)).sin().powi(2);
         let [a0, a1, a2] = self.amps;
         let [f0, f1, f2] = self.freqs;
@@ -487,110 +863,46 @@ impl HarmonicJitter {
 // Generates randomized, non-overlapping port coordinates in top-to-bottom order.
 // Varies both the vertical gaps between adjacent ports and the horizontal X alignment
 // so a solver cannot rely on fixed grid coordinates or uniform inter-port spacing.
-fn random_port_coords<R: Rng>(
-    count: usize,
-    height: f32,
-    v_pad: f32,
-    base_x: f32,
-    x_jitter: f32,
-    rng: &mut R,
-) -> Vec<(f32, f32)> {
-    if count == 0 {
+fn random_port_coords<R: Rng>(layout: PortLayout, rng: &mut R) -> Vec<(f32, f32)> {
+    if layout.count == 0 {
         return Vec::new();
     }
-    if count == 1 {
-        let x = base_x + rng.random_range(-x_jitter..=x_jitter);
-        let y = height * 0.5 + rng.random_range(-25.0..=25.0);
+    if layout.count == 1 {
+        let x = layout.base_x + rng.random_range(-layout.x_jitter..=layout.x_jitter);
+        let y = layout.height * 0.5 + rng.random_range(-25.0..=25.0);
         return vec![(x, y)];
     }
 
-    let avail_h = (height - 2.0 * v_pad).max(120.0);
-    // Guarantee enough vertical clearance that 20px font glyphs never collide
-    let min_gap = (avail_h / (count as f32 + 1.15)).clamp(20.0, 30.0);
-    let slack = (avail_h - min_gap * (count as f32 - 1.0)).max(4.0);
+    let avail_h = (layout.height - 2.0 * layout.v_pad).max(120.0);
+    // Guarantee enough vertical clearance that 20px font glyphs never collide.
+    let min_gap = (avail_h / (layout.count as f32 + 1.15)).clamp(20.0, 30.0);
+    let slack = (avail_h - min_gap * (layout.count as f32 - 1.0)).max(4.0);
 
-    // Distribute slack across top margin, (count - 1) inter-port gaps, and bottom margin
-    let mut weights = vec![0.0_f32; count + 1];
-    for w in weights.iter_mut() {
-        *w = rng.random_range(0.12..1.0);
-    }
-    // Give one random inter-port gap extra weight to create asymmetric spacing
-    let wide_slot = rng.random_range(0..=count);
+    // Distribute slack across top margin, (count - 1) inter-port gaps, and bottom margin.
+    let mut weights: Vec<f32> = (0..=layout.count).map(|_| rng.random_range(0.12..1.0)).collect();
+    // Give one random inter-port gap extra weight to create asymmetric spacing.
+    let wide_slot = rng.random_range(0..=layout.count);
     if let Some(w) = weights.get_mut(wide_slot) {
         *w += rng.random_range(0.8..1.8);
     }
 
     let weight_sum: f32 = weights.iter().sum::<f32>().max(1e-5);
-    let mut coords = Vec::with_capacity(count);
+    let mut coords = Vec::with_capacity(layout.count);
     let first_weight = weights.first().copied().unwrap_or(0.5);
-    let mut curr_y = v_pad + slack * (first_weight / weight_sum);
+    let mut curr_y = layout.v_pad + slack * (first_weight / weight_sum);
 
-    for (i, &weight) in weights.iter().enumerate().take(count) {
+    for (i, &weight) in weights.iter().enumerate().take(layout.count) {
         if i > 0 {
             curr_y += min_gap + slack * (weight / weight_sum);
         }
-        let x = base_x + rng.random_range(-x_jitter..=x_jitter);
+        let x = layout.base_x + rng.random_range(-layout.x_jitter..=layout.x_jitter);
         coords.push((x, curr_y));
     }
 
     coords
 }
 
-// Evaluates a cubic Bezier curve at step t in [0.0, 1.0]
-#[inline(always)]
-fn cubic_bezier(
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    p3: (f32, f32),
-    t: f32,
-) -> (f32, f32) {
-    let u = 1.0 - t;
-    let tt = t * t;
-    let uu = u * u;
-    let uuu = uu * u;
-    let ttt = tt * t;
-
-    let x = uuu * p0.0 + 3.0 * uu * t * p1.0 + 3.0 * u * tt * p2.0 + ttt * p3.0;
-    let y = uuu * p0.1 + 3.0 * uu * t * p1.1 + 3.0 * u * tt * p2.1 + ttt * p3.1;
-    (x, y)
-}
-
-// Evaluates the first derivative dB/dt of a cubic Bezier curve to derive the unit normal vector
-#[inline(always)]
-fn cubic_bezier_derivative(
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    p3: (f32, f32),
-    t: f32,
-) -> (f32, f32) {
-    let u = 1.0 - t;
-    let dx =
-        3.0 * u * u * (p1.0 - p0.0) + 6.0 * u * t * (p2.0 - p1.0) + 3.0 * t * t * (p3.0 - p2.0);
-    let dy =
-        3.0 * u * u * (p1.1 - p0.1) + 6.0 * u * t * (p2.1 - p1.1) + 3.0 * t * t * (p3.1 - p2.1);
-    (dx, dy)
-}
-
-// Evaluates 49 coarse points and unit tangents on the stack in < 500ns (no trig, no heap allocation)
-fn eval_coarse_bezier(
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    p3: (f32, f32),
-) -> [CoarsePoint; COARSE_STEPS + 1] {
-    let inv = 1.0 / (COARSE_STEPS as f32);
-    std::array::from_fn(|i| {
-        let t = (i as f32) * inv;
-        let (x, y) = cubic_bezier(p0, p1, p2, p3, t);
-        let (dx, dy) = cubic_bezier_derivative(p0, p1, p2, p3, t);
-        let inv_len = 1.0 / fast_len(dx, dy).max(1e-5);
-        CoarsePoint { x, y, tx: dx * inv_len, ty: dy * inv_len }
-    })
-}
-
-// Ultra-fast O(1)-allocation clarity check on coarse Bezier curves BEFORE expensive 2000-step sampling.
+// Ultra-fast O(1)-allocation clarity check on coarse Bézier curves BEFORE expensive 2000-step sampling.
 // Returns (is_acceptable, penalty_score).
 // Rejects curves that:
 // 1. Cross or graze another wire (< 7.5px) at a shallow angle (|cos(theta)| > 0.86, ~30 deg)
@@ -623,7 +935,7 @@ fn check_coarse_clarity(
         let mut overlap_run = 0usize;
 
         for (ci, &cpt) in cand.iter().enumerate().take(max_step + 1).skip(min_step) {
-            // Since x increases almost monotonically with step t, we only need to check a window of `oi`
+            // Since x increases almost monotonically with step t, check a local window of `oi`.
             let oi_start = ci.saturating_sub(14).max(min_step);
             let oi_end = (ci + 14).min(max_step);
 
@@ -664,60 +976,52 @@ fn check_coarse_clarity(
     (!hard_reject, penalty)
 }
 
-// Resamples a cubic Bezier curve into equidistant points along its true pixel arc length
-// and applies harmonic normal-vector orientation jitter
-fn sample_bezier_by_arc_length<R: Rng>(
+// Rejection-samples control points for a full-span wire between `p0` and `p3`.
+fn sample_best_full_span_wire<R: Rng>(
     p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
     p3: (f32, f32),
-    step_px: f32,
+    bounds: CanvasBounds,
+    accepted_coarse: &[[CoarsePoint; COARSE_STEPS + 1]],
+    shared_origin: Option<usize>,
+    shared_dest: Option<usize>,
     rng: &mut R,
-) -> Vec<SamplePoint> {
-    const FINE_STEPS: usize = 2000;
-    let mut samples = Vec::with_capacity(600);
-    let mut prev = p0;
-    let mut total_len = 0.0;
-    let mut next_emit = 0.0;
+) -> (CubicBezier, [CoarsePoint; COARSE_STEPS + 1]) {
+    const MAX_COARSE_ATTEMPTS: usize = 24;
 
-    let (dx0, dy0) = cubic_bezier_derivative(p0, p1, p2, p3, 0.0);
-    let norm0 = fast_len(dx0, dy0).max(1e-5);
-    samples.push(SamplePoint { x: p0.0, y: p0.1, nx: -dy0 / norm0, ny: dx0 / norm0, arc_len: 0.0 });
+    let mut best_curve = CubicBezier { p0, p1: p0, p2: p3, p3 };
+    let mut best_coarse = [CoarsePoint::default(); COARSE_STEPS + 1];
+    let mut best_penalty = f32::INFINITY;
+    let y_span = bounds.height as f32 - 2.0 * bounds.padding;
 
-    for i in 1..=FINE_STEPS {
-        let t = i as f32 / FINE_STEPS as f32;
-        let curr = cubic_bezier(p0, p1, p2, p3, t);
-        let seg_len = fast_len(curr.0 - prev.0, curr.1 - prev.1);
-        total_len += seg_len;
+    for _ in 0..MAX_COARSE_ATTEMPTS {
+        let p1 = (
+            bounds.padding + rng.random_range(68.0..165.0),
+            bounds.padding + rng.random_range(0.0..y_span),
+        );
+        let p2 = (
+            bounds.width as f32 - bounds.padding - rng.random_range(68.0..165.0),
+            bounds.padding + rng.random_range(0.0..y_span),
+        );
 
-        if total_len >= next_emit {
-            let (dx, dy) = cubic_bezier_derivative(p0, p1, p2, p3, t);
-            let norm = fast_len(dx, dy).max(1e-5);
-            samples.push(SamplePoint {
-                x: curr.0,
-                y: curr.1,
-                nx: -dy / norm,
-                ny: dx / norm,
-                arc_len: total_len,
-            });
-            next_emit += step_px;
+        let curve = CubicBezier { p0, p1, p2, p3 };
+        let coarse = curve.eval_coarse();
+        let (ok, penalty) =
+            check_coarse_clarity(&coarse, accepted_coarse, shared_origin, shared_dest);
+
+        if penalty < best_penalty {
+            best_penalty = penalty;
+            best_curve = curve;
+            best_coarse = coarse;
         }
-        prev = curr;
+        if ok && penalty < 20.0 {
+            break;
+        }
     }
 
-    // Apply continuous multi-frequency normal perturbation
-    let jitter = HarmonicJitter::random(rng);
-    for pt in samples.iter_mut() {
-        let offset = jitter.eval(pt.arc_len, total_len);
-        pt.x += pt.nx * offset;
-        pt.y += pt.ny * offset;
-    }
-
-    recompute_arc_lengths(&mut samples);
-    samples
+    (best_curve, best_coarse)
 }
 
-// Recomputes cumulative Euclidean arc length and finite-difference unit normals after displacements
+// Recomputes cumulative Euclidean arc length and finite-difference unit normals after displacements.
 fn recompute_arc_lengths(samples: &mut [SamplePoint]) {
     let Some((first, rest)) = samples.split_first_mut() else {
         return;
@@ -750,7 +1054,7 @@ fn recompute_arc_lengths(samples: &mut [SamplePoint]) {
 // Injects an antisymmetric S-wave deflection centered on each underpass cut so pre-cut tangents miss the exit,
 // scaled by crossing angle sin^2(theta) so shallow crossings are never shifted into ambiguous alignment.
 fn apply_underpass_swerves(all_wires: &mut [Vec<SamplePoint>], cut_radius: f32) {
-    // Scale spatial spread with amplitude so high MAX_SWERVE_AMP never folds/cusps the wire
+    // Scale spatial spread with amplitude so high MAX_SWERVE_AMP never folds/cusps the wire.
     let swerve_sigma: f32 = (7.0_f32).max(MAX_SWERVE_AMP * 0.85);
     let cut_radius_sq = cut_radius * cut_radius;
     let min_swerve_sep = (swerve_sigma * 3.2).max(26.0);
@@ -785,7 +1089,7 @@ fn apply_underpass_swerves(all_wires: &mut [Vec<SamplePoint>], cut_radius: f32) 
                 if let Some(cos_ang) = crossing_cos {
                     let sin_sq = (1.0 - cos_ang * cos_ang).clamp(0.0, 1.0);
                     if sin_sq > 0.25 {
-                        let sign = if (i + j) % 2 == 0 { 1.0 } else { -1.0 };
+                        let sign = if (i + j).is_multiple_of(2) { 1.0 } else { -1.0 };
                         swerve_centers.push((i, pt.arc_len, sign * MAX_SWERVE_AMP * sin_sq));
                         last_recorded_s = pt.arc_len;
                     }
@@ -795,9 +1099,9 @@ fn apply_underpass_swerves(all_wires: &mut [Vec<SamplePoint>], cut_radius: f32) 
         }
     }
 
-    // Apply all swerves for a wire in a single pass so s_center indices and normals stay coherent
+    // Apply all swerves for a wire in a single pass so s_center indices and normals stay coherent.
     for (wire_idx, wire) in all_wires.iter_mut().enumerate() {
-        let total_len = wire.last().map(|p| p.arc_len).unwrap_or(1.0);
+        let total_len = wire.last().map_or(1.0, |p| p.arc_len);
         let mut modified = false;
 
         for pt in wire.iter_mut() {
@@ -809,7 +1113,7 @@ fn apply_underpass_swerves(all_wires: &mut [Vec<SamplePoint>], cut_radius: f32) 
                 let ds = pt.arc_len - s_center;
                 if ds.abs() < swerve_sigma * 3.2 {
                     let u = ds / swerve_sigma;
-                    // Fast algebraic approximation to u * exp(-0.5 * u^2): u / (1 + 0.5 * u^2)^2
+                    // Fast algebraic approximation to u * exp(-0.5 * u^2): u / (1 + 0.5 * u^2)^2.
                     let denom = 1.0 + 0.5 * u * u;
                     let dipole = signed_amp * u / (denom * denom);
                     let endpoint_guard = (PI * (pt.arc_len / total_len).clamp(0.0, 1.0)).sin();
@@ -829,65 +1133,29 @@ fn apply_underpass_swerves(all_wires: &mut [Vec<SamplePoint>], cut_radius: f32) 
     }
 }
 
-// Smooth 3D elevation wave so wires weave over and under each other rather than stacking flat
-#[inline(always)]
+// Smooth 3D elevation wave so wires weave over and under each other rather than stacking flat.
+#[inline]
 fn wire_elevation(wire_idx: usize, x: f32) -> f32 {
     (x * 0.038 + (wire_idx as f32) * 1.73).sin()
 }
 
-// Asymmetric dash-dot-dash cadence (period = 34px) with spatial chirp modulation to defeat fixed-stride Hough/Radon transforms
-#[inline(always)]
+// Asymmetric dash-dot-dash cadence (period = 34px) with spatial chirp modulation to defeat
+// fixed-stride Hough/Radon transforms.
+#[inline]
 fn is_dash_on(arc_len: f32, phase_offset: f32) -> bool {
     let warped_s = arc_len + 9.5 * (arc_len * 0.021 + phase_offset * 0.18).sin();
     let pos = (warped_s + phase_offset).rem_euclid(34.0);
     (pos < 14.0) || (19.0..28.0).contains(&pos)
 }
 
-// Picks a character from the shuffled pool, consuming each unique character once before wrapping.
-// Because `pool` has 32 unique characters and right ports + wire badges <= 32, every character
-// in the correct answer is guaranteed to be unique.
-fn pick_non_clashing_digit<R: Rng>(
-    x: f32,
-    y: f32,
-    existing: &[BadgePlacement],
-    pool: &[&'static str],
-    cursor: &mut usize,
-    rng: &mut R,
-) -> &'static str {
-    const MIN_SAME_DIGIT_DIST_SQ: f32 = 52.0 * 52.0;
-    let pool_len = pool.len();
-    if pool_len == 0 {
-        return "0";
-    }
-    if let Some(&unique_char) = pool.get(*cursor) {
-        *cursor += 1;
-        return unique_char;
-    }
-    for attempt in 0..pool_len {
-        let Some(&candidate) = pool.get((*cursor + attempt) % pool_len) else {
-            continue;
-        };
-        let clash = existing.iter().any(|b| {
-            b.digit == candidate && dist_sq(x, y, b.x as f32, b.y as f32) < MIN_SAME_DIGIT_DIST_SQ
-        });
-        if !clash {
-            *cursor += attempt + 1;
-            return candidate;
-        }
-    }
-    let fallback = pool.get(rng.random_range(0..pool_len)).copied().unwrap_or("0");
-    *cursor += 1;
-    fallback
-}
-
 // A decoy badge must not touch another wire. Besides making ownership ambiguous,
-// its 8.5px halo would otherwise cut a gap in that wire as well.
+// its halo would otherwise cut a gap in that wire as well.
 fn decoy_site_is_clear(
     all_wires: &[Vec<SamplePoint>],
     own_wire_idx: usize,
     pt: &SamplePoint,
 ) -> bool {
-    // Slightly more than the 17.5px clearance already used for arc decoys.
+    // Slightly more than the 17.5px clearance used for arc decoys.
     const MIN_FOREIGN_WIRE_D2: f32 = 18.0 * 18.0;
 
     all_wires.iter().enumerate().all(|(other_idx, other_wire)| {
@@ -907,8 +1175,7 @@ fn select_wire_badges<R: Rng>(
     badged_wire_count: usize,
     queried_wires: &[usize],
     badges_per_wire: usize,
-    pool: &[&'static str],
-    pool_cursor: &mut usize,
+    pool: &mut SymbolPool<'_>,
     rng: &mut R,
 ) -> (Vec<Vec<BadgePlacement>>, Vec<BadgePlacement>) {
     let total_wires = badged_wire_count.min(all_wires.len());
@@ -916,7 +1183,7 @@ fn select_wire_badges<R: Rng>(
         vec![Vec::with_capacity(badges_per_wire); all_wires.len()];
     let mut all_placed: Vec<BadgePlacement> = Vec::with_capacity(total_wires * badges_per_wire);
 
-    // Prioritize queried wires for clean spacing, but randomize their longitudinal target frac
+    // Prioritize queried wires for clean spacing, but randomize their longitudinal target frac.
     let mut order = Vec::with_capacity(total_wires);
     order.extend_from_slice(queried_wires);
     for idx in 0..total_wires {
@@ -926,18 +1193,18 @@ fn select_wire_badges<R: Rng>(
     }
 
     let band_span = 0.68 / (badges_per_wire as f32);
+    let mut fracs: Vec<f32> = Vec::with_capacity(total_wires);
 
     for band in 0..badges_per_wire {
         let band_min = 0.16 + (band as f32) * band_span;
         let band_max = band_min + band_span;
 
-        // Shuffle horizontal target fractions inside this band so queried wires don't always sit left
-        let mut fracs: Vec<f32> = (0..total_wires)
-            .map(|slot| {
-                let t = (slot as f32 + rng.random_range(0.15..0.85)) / (total_wires as f32);
-                band_min + 0.03 + t * (band_span - 0.06)
-            })
-            .collect();
+        // Shuffle horizontal target fractions inside this band so queried wires don't always sit left.
+        fracs.clear();
+        fracs.extend((0..total_wires).map(|slot| {
+            let t = (slot as f32 + rng.random_range(0.15..0.85)) / (total_wires as f32);
+            band_min + 0.03 + t * (band_span - 0.06)
+        }));
         fracs.shuffle(rng);
 
         for (&idx, &raw_frac) in order.iter().zip(fracs.iter()) {
@@ -961,8 +1228,7 @@ fn select_wire_badges<R: Rng>(
             for (cand_idx, &pt) in
                 wire.iter().enumerate().take(end_idx + 1).skip(start_idx).step_by(6)
             {
-                // For optional decoys, clearance is mandatory rather than merely
-                // increasing/decreasing the candidate's score.
+                // For optional decoys, clearance is mandatory rather than merely affecting score.
                 if !is_queried && !decoy_site_is_clear(all_wires, idx, &pt) {
                     continue;
                 }
@@ -993,7 +1259,7 @@ fn select_wire_badges<R: Rng>(
                     }
                 }
 
-                // Enforce a strong penalty if two badges come within 24px (24^2 = 576)
+                // Enforce a strong penalty if two badges come within 24px (24^2 = 576).
                 let badge_term = if min_badge_d2 < 576.0 {
                     min_badge_d2 * 4.0 - 3000.0
                 } else {
@@ -1014,10 +1280,9 @@ fn select_wire_badges<R: Rng>(
 
             let best_pt = match best_pt {
                 Some(pt) => pt,
-                // Decoys are optional: never fall back to the unchecked center
-                // point when every candidate was rejected.
+                // Decoys are optional: skip placement if no candidate has sufficient wire clearance.
                 None if !is_queried => continue,
-                // Preserve the existing behavior for mandatory answer badges.
+                // Mandatory answer badges fall back to the band center so answer length stays exact.
                 None => {
                     let Some(&fallback_pt) = wire.get(center_idx).or_else(|| wire.first()) else {
                         continue;
@@ -1028,9 +1293,8 @@ fn select_wire_badges<R: Rng>(
 
             let bx = best_pt.x.round() as i32;
             let by = best_pt.y.round() as i32;
-            let digit =
-                pick_non_clashing_digit(bx as f32, by as f32, &all_placed, pool, pool_cursor, rng);
-            // Unit tangent vector t(s) from unit normal (-dy/ds, dx/ds) -> (dx/ds, dy/ds) = (ny, -nx)
+            let digit = pool.pick_non_clashing(bx as f32, by as f32, &all_placed, rng);
+            // Unit tangent vector t(s) from unit normal (-dy/ds, dx/ds) -> (dx/ds, dy/ds) = (ny, -nx).
             let placement = BadgePlacement {
                 x: bx,
                 y: by,
@@ -1046,8 +1310,8 @@ fn select_wire_badges<R: Rng>(
         }
     }
 
-    // Ensure badges on each wire are strictly ordered left-to-right by X coordinate
-    for wire_badges in per_wire.iter_mut() {
+    // Ensure badges on each wire are strictly ordered left-to-right by X coordinate.
+    for wire_badges in &mut per_wire {
         wire_badges.sort_by_key(|b| b.x);
     }
 
@@ -1061,27 +1325,24 @@ fn select_decoy_arc_badges<R: Rng>(
     all_wires: &[Vec<SamplePoint>],
     all_placed: &mut Vec<BadgePlacement>,
     extra_count: usize,
-    width: u32,
-    height: u32,
-    padding: f32,
-    pool: &[&'static str],
-    pool_cursor: &mut usize,
+    bounds: CanvasBounds,
+    pool: &mut SymbolPool<'_>,
     rng: &mut R,
 ) -> Vec<BadgePlacement> {
     const MIN_WIRE_CLEARANCE_SQ: f32 = 16.0 * 16.0;
     const MIN_BADGE_CLEARANCE_SQ: f32 = 22.5 * 22.5;
 
     let mut decoy_badges = Vec::with_capacity(extra_count);
-    let min_x = padding + 22.0;
-    let max_x = (width as f32) - padding - 26.0;
+    let min_x = bounds.padding + 22.0;
+    let max_x = (bounds.width as f32) - bounds.padding - 26.0;
     let min_y = 20.0_f32;
-    let max_y = (height as f32) - 20.0;
+    let max_y = (bounds.height as f32) - 20.0;
 
     for slot in 0..extra_count {
         // Bias the first half of decoy numbers toward the left half of the canvas
-        // to trap nearest-neighbor / port-proximity heuristics
+        // to trap nearest-neighbor / port-proximity heuristics.
         let x_upper = if slot * 2 < extra_count {
-            padding + (width as f32 - 2.0 * padding) * 0.55
+            bounds.padding + (bounds.width as f32 - 2.0 * bounds.padding) * 0.55
         } else {
             max_x
         };
@@ -1119,8 +1380,7 @@ fn select_decoy_arc_badges<R: Rng>(
         if let Some((cx, cy, _)) = best_cand {
             let bx = cx.round() as i32;
             let by = cy.round() as i32;
-            let digit =
-                pick_non_clashing_digit(bx as f32, by as f32, all_placed, pool, pool_cursor, rng);
+            let digit = pool.pick_non_clashing(bx as f32, by as f32, all_placed, rng);
             let theta0 = rng.random_range(-0.65_f32..0.65_f32);
             let placement = BadgePlacement {
                 x: bx,
@@ -1138,11 +1398,49 @@ fn select_decoy_arc_badges<R: Rng>(
     decoy_badges
 }
 
+#[derive(Clone, Copy)]
+struct PortStyle {
+    px_scale: f32,
+    stroke_color: Rgb<u8>,
+    bg_color: Rgb<u8>,
+}
+
+fn draw_port_labels<R: Rng>(
+    img: &mut RgbImage,
+    renderer: &mut GlyphRenderer<'_>,
+    coords: &[(f32, f32)],
+    labels: &[&str],
+    style: PortStyle,
+    rng: &mut R,
+) {
+    for (&(px, py), &label) in coords.iter().zip(labels.iter()) {
+        let cx = (px + 5.0).round() as i32;
+        let cy = py.round() as i32;
+        let fg_color = if rng.random_bool(0.45) {
+            draw_filled_circle_mut(img, (cx, cy), 10, style.stroke_color);
+            style.bg_color
+        } else {
+            style.stroke_color
+        };
+        renderer.draw_distorted_glyph_mut(
+            img,
+            GlyphSpec {
+                text: label,
+                center: (cx, cy),
+                base_px_scale: style.px_scale,
+                tangent_angle: 0.0,
+                fg_color,
+            },
+            rng,
+        );
+    }
+}
+
 // Draws the pristine cubic Béziers for the correct answer wires (before harmonic jitter
 // and underpass swerves), and outlines their answer badges.
 fn draw_debug_overlay(
     img: &mut RgbImage,
-    clear_beziers: &[[(f32, f32); 4]],
+    clear_beziers: &[CubicBezier],
     per_wire_badges: &[Vec<BadgePlacement>],
     queried_wires: &[usize],
 ) {
@@ -1151,14 +1449,14 @@ fn draw_debug_overlay(
 
     // Draw only the Bézier curves belonging to the correct answer wires.
     for &wire_idx in queried_wires {
-        let Some(&[p0, p1, p2, p3]) = clear_beziers.get(wire_idx) else {
+        let Some(&curve) = clear_beziers.get(wire_idx) else {
             continue;
         };
-        let mut previous = p0;
+        let mut previous = curve.p0;
 
         for step in 1..=CURVE_STEPS {
             let t = step as f32 / CURVE_STEPS as f32;
-            let current = cubic_bezier(p0, p1, p2, p3, t);
+            let current = curve.eval(t);
 
             draw_antialiased_line_segment_mut(
                 img,
@@ -1179,11 +1477,11 @@ fn draw_debug_overlay(
             continue;
         };
         for badge in badges {
-            // Draw a solid, gap-free 2px ring covering radius 11 to 12 (10.5 <= r <= 12.5)
+            // Draw a solid, gap-free 2px ring covering radius 11 to 12 (10.5 <= r <= 12.5).
             for dy in -13..=13 {
                 for dx in -13..=13 {
                     let d2 = dx * dx + dy * dy;
-                    // 10.5^2 = 110.25, 12.5^2 = 156.25
+                    // 10.5^2 = 110.25, 12.5^2 = 156.25.
                     if (111..=156).contains(&d2) {
                         let px = badge.x + dx;
                         let py = badge.y + dy;
@@ -1197,29 +1495,48 @@ fn draw_debug_overlay(
     }
 }
 
-pub fn generate_path_captcha(hardness: Hardness) -> Result<CaptchaChallenge, zenwebp::EncodeError> {
+/// Generates a single path-tracing CAPTCHA challenge at the requested [`Hardness`].
+///
+/// # Errors
+///
+/// Returns [`CaptchaError::FontLoad`] if the embedded font cannot be parsed, or
+/// [`CaptchaError::WebpEncode`] if lossless WebP encoding fails.
+pub fn generate_path_captcha(hardness: Hardness) -> Result<CaptchaChallenge, CaptchaError> {
     generate_path_captcha_impl(hardness, false).map(|(challenge, _)| challenge)
 }
 
-/// Debugging only: adds red pristine Béziers and outlines the answer badges.
-/// Returns (original_challenge, debug_overlay_challenge).
-/// Do not use this variant for challenges served to users.
+/// Generates a CAPTCHA challenge along with a debug-overlay copy highlighting the solution.
+///
+/// Returns `(original_challenge, debug_overlay_challenge)` with pristine red Bézier curves and
+/// circled answer badges drawn on the debug image. Do not serve the debug variant to end users.
+///
+/// # Errors
+///
+/// Returns [`CaptchaError::FontLoad`] if the embedded font cannot be parsed, or
+/// [`CaptchaError::WebpEncode`] if lossless WebP encoding fails.
 pub fn generate_path_captcha_with_debug_overlay(
     hardness: Hardness,
-) -> Result<(CaptchaChallenge, CaptchaChallenge), zenwebp::EncodeError> {
+) -> Result<(CaptchaChallenge, CaptchaChallenge), CaptchaError> {
     let (challenge, debug_challenge) = generate_path_captcha_impl(hardness, true)?;
     let debug_challenge = debug_challenge.unwrap_or_else(|| challenge.clone());
     Ok((challenge, debug_challenge))
 }
 
+/// Generates a CAPTCHA challenge and optionally renders a debug-overlay variant.
+///
+/// # Errors
+///
+/// Returns [`CaptchaError::FontLoad`] if the embedded font cannot be parsed, or
+/// [`CaptchaError::WebpEncode`] if lossless WebP encoding fails.
 pub fn generate_path_captcha_impl(
     hardness: Hardness,
     debug_overlay: bool,
-) -> Result<(CaptchaChallenge, Option<CaptchaChallenge>), zenwebp::EncodeError> {
+) -> Result<(CaptchaChallenge, Option<CaptchaChallenge>), CaptchaError> {
     const WIDTH: u32 = 460;
     const HEIGHT: u32 = 270;
     const PADDING: f32 = 36.0;
     const MAX_COARSE_ATTEMPTS: usize = 24;
+    const CANVAS: CanvasBounds = CanvasBounds { width: WIDTH, height: HEIGHT, padding: PADDING };
 
     let (real_wires, decoy_wires, total_right_ports) = hardness.params();
     let dead_end_wires = hardness.dead_end_wires();
@@ -1238,7 +1555,7 @@ pub fn generate_path_captcha_impl(
     const OVERPASS_SOLID_RADIUS: f32 = 9.0;
     const OVERPASS_SOLID_RADIUS_SQ: f32 = OVERPASS_SOLID_RADIUS * OVERPASS_SOLID_RADIUS;
 
-    // Empty halo radius around each number and solid-wire entry/exit lock
+    // Empty halo radius around each number and solid-wire entry/exit lock.
     const BADGE_HALO_RADIUS: f32 = 10.5;
     const BADGE_HALO_RADIUS_SQ: f32 = BADGE_HALO_RADIUS * BADGE_HALO_RADIUS;
     const BADGE_SOLID_LOCK_RADIUS_SQ: f32 = 16.0 * 16.0;
@@ -1248,7 +1565,7 @@ pub fn generate_path_captcha_impl(
     let mut img = RgbImage::from_pixel(WIDTH, HEIGHT, bg_color);
     let mut rng = rand::rng();
 
-    // Left ports include both real ports (1..=real_wires) and decoy ports (real_wires+1..=total_left_ports)
+    // Left ports include both real ports (1..=real_wires) and decoy ports (real_wires+1..=total_left_ports).
     let left_labels = LEFT_PORT_LABELS.get(..total_left_ports).unwrap_or(&LEFT_PORT_LABELS);
 
     // Shuffle all 32 Base32 characters; allocate right port labels first, then badges from the remaining pool
@@ -1257,8 +1574,8 @@ pub fn generate_path_captcha_impl(
     symbol_pool.shuffle(&mut rng);
 
     let right_port_count = total_right_ports.min(symbol_pool.len());
-    let (right_labels, waypoint_pool) = symbol_pool.split_at(right_port_count);
-    let mut pool_cursor: usize = 0;
+    let (right_labels, waypoint_symbols) = symbol_pool.split_at(right_port_count);
+    let mut waypoint_pool = SymbolPool::new(waypoint_symbols);
 
     // Shuffle right-hand destinations: indices 0..real_wires are real wires,
     // indices real_wires..full_span_wires are full-span decoy wires from decoy left ports.
@@ -1273,20 +1590,30 @@ pub fn generate_path_captcha_impl(
     // interspersed vertically with real ports (1..4) rather than always sitting at the bottom.
     let left_v_pad = if total_left_ports >= 6 { 22.0 } else { 32.0 };
     let right_v_pad = if right_port_count >= 7 { 22.0 } else { 32.0 };
-    let mut left_port_coords =
-        random_port_coords(total_left_ports, HEIGHT as f32, left_v_pad, 14.0, 4.0, &mut rng);
+    let mut left_port_coords = random_port_coords(
+        PortLayout {
+            count: total_left_ports,
+            height: HEIGHT as f32,
+            v_pad: left_v_pad,
+            base_x: 14.0,
+            x_jitter: 4.0,
+        },
+        &mut rng,
+    );
     left_port_coords.shuffle(&mut rng);
 
     let right_port_coords = random_port_coords(
-        right_port_count,
-        HEIGHT as f32,
-        right_v_pad,
-        (WIDTH - 24) as f32,
-        4.0,
+        PortLayout {
+            count: right_port_count,
+            height: HEIGHT as f32,
+            v_pad: right_v_pad,
+            base_x: (WIDTH - 24) as f32,
+            x_jitter: 4.0,
+        },
         &mut rng,
     );
 
-    // Pick `queried_count` distinct real wires and sort them in ascending order
+    // Pick `queried_count` distinct real wires and sort them in ascending order.
     let mut query_indices: Vec<usize> = (0..real_wires).collect();
     query_indices.shuffle(&mut rng);
     query_indices.truncate(queried_count);
@@ -1296,10 +1623,10 @@ pub fn generate_path_captcha_impl(
     let mut accepted_coarse: Vec<[CoarsePoint; COARSE_STEPS + 1]> = Vec::with_capacity(total_wires);
     let mut dash_phases: Vec<f32> = Vec::with_capacity(total_wires);
     let mut wire_modulations: Vec<StrokeModulation> = Vec::with_capacity(total_wires);
-    let mut clear_beziers: Vec<[(f32, f32); 4]> = Vec::with_capacity(total_wires);
+    let mut clear_beziers: Vec<CubicBezier> = Vec::with_capacity(total_wires);
     let mut wire_origin_ports: Vec<usize> = Vec::with_capacity(total_wires);
 
-    // 1. Sample the real wires (originating from left ports 0..real_wires)
+    // 1. Sample the real wires (originating from left ports 0..real_wires).
     for (port_idx, (&(lx, ly), &dest_idx)) in
         left_port_coords.iter().zip(dest_indices.iter()).take(real_wires).enumerate()
     {
@@ -1307,43 +1634,18 @@ pub fn generate_path_captcha_impl(
         let p0 = (lx + 18.0, ly);
         let p3 = (rx - 8.0, ry);
 
-        let mut best_ctrl = [p0, p0, p3, p3];
-        let mut best_coarse = [CoarsePoint::default(); COARSE_STEPS + 1];
-        let mut best_penalty = f32::INFINITY;
+        let (best_curve, best_coarse) =
+            sample_best_full_span_wire(p0, p3, CANVAS, &accepted_coarse, None, None, &mut rng);
 
-        for _ in 0..MAX_COARSE_ATTEMPTS {
-            let p1 = (
-                PADDING + rng.random_range(68.0..165.0),
-                PADDING + rng.random_range(0.0..(HEIGHT as f32 - 2.0 * PADDING)),
-            );
-            let p2 = (
-                WIDTH as f32 - PADDING - rng.random_range(68.0..165.0),
-                PADDING + rng.random_range(0.0..(HEIGHT as f32 - 2.0 * PADDING)),
-            );
-
-            let coarse = eval_coarse_bezier(p0, p1, p2, p3);
-            let (ok, penalty) = check_coarse_clarity(&coarse, &accepted_coarse, None, None);
-
-            if penalty < best_penalty {
-                best_penalty = penalty;
-                best_ctrl = [p0, p1, p2, p3];
-                best_coarse = coarse;
-            }
-            if ok && penalty < 20.0 {
-                break;
-            }
-        }
-
-        let [p0, p1, p2, p3] = best_ctrl;
         accepted_coarse.push(best_coarse);
-        clear_beziers.push(best_ctrl);
+        clear_beziers.push(best_curve);
         wire_origin_ports.push(port_idx);
-        all_wires.push(sample_bezier_by_arc_length(p0, p1, p2, p3, 1.0, &mut rng));
+        all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
         dash_phases.push(rng.random_range(0.0..34.0));
         wire_modulations.push(StrokeModulation::random(&mut rng));
     }
 
-    // 2. Sample full-span decoy wires originating from decoy left ports (numbers real_wires+1..=total_left_ports)
+    // 2. Sample full-span decoy wires originating from decoy left ports (real_wires+1..=total_left_ports)
     // and traveling all the way across the canvas into right ports.
     for (decoy_slot, (i, &dest_idx)) in
         dest_indices.iter().enumerate().take(full_span_wires).skip(real_wires).enumerate()
@@ -1359,46 +1661,26 @@ pub fn generate_path_captcha_impl(
         let shared_dest =
             dest_indices.get(..i).and_then(|slice| slice.iter().position(|&d| d == dest_idx));
 
-        let mut best_ctrl = [p0, p0, p3, p3];
-        let mut best_coarse = [CoarsePoint::default(); COARSE_STEPS + 1];
-        let mut best_penalty = f32::INFINITY;
+        let (best_curve, best_coarse) = sample_best_full_span_wire(
+            p0,
+            p3,
+            CANVAS,
+            &accepted_coarse,
+            shared_origin,
+            shared_dest,
+            &mut rng,
+        );
 
-        for _ in 0..MAX_COARSE_ATTEMPTS {
-            let p1 = (
-                PADDING + rng.random_range(68.0..165.0),
-                PADDING + rng.random_range(0.0..(HEIGHT as f32 - 2.0 * PADDING)),
-            );
-            let p2 = (
-                WIDTH as f32 - PADDING - rng.random_range(68.0..165.0),
-                PADDING + rng.random_range(0.0..(HEIGHT as f32 - 2.0 * PADDING)),
-            );
-
-            let coarse = eval_coarse_bezier(p0, p1, p2, p3);
-            let (ok, penalty) =
-                check_coarse_clarity(&coarse, &accepted_coarse, shared_origin, shared_dest);
-
-            if penalty < best_penalty {
-                best_penalty = penalty;
-                best_ctrl = [p0, p1, p2, p3];
-                best_coarse = coarse;
-            }
-            if ok && penalty < 20.0 {
-                break;
-            }
-        }
-
-        let [p0, p1, p2, p3] = best_ctrl;
         accepted_coarse.push(best_coarse);
-        clear_beziers.push(best_ctrl);
+        clear_beziers.push(best_curve);
         wire_origin_ports.push(port_idx);
-        all_wires.push(sample_bezier_by_arc_length(p0, p1, p2, p3, 1.0, &mut rng));
+        all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
         dash_phases.push(rng.random_range(0.0..34.0));
         wire_modulations.push(StrokeModulation::random(&mut rng));
     }
 
-    // 3. Sample unconnected "dead-end" wires originating from valid or decoy left ports that terminate mid-canvas
+    // 3. Sample unconnected "dead-end" wires originating from valid or decoy left ports that terminate mid-canvas.
     for dead_idx in 0..dead_end_wires {
-        // Originate either from an unused decoy left port or bifurcate from a valid left port
         let port_idx = if dead_idx == 0 && total_left_ports > full_span_wires {
             total_left_ports - 1
         } else {
@@ -1408,7 +1690,7 @@ pub fn generate_path_captcha_impl(
         let p0 = (lx + 18.0, ly);
         let shared_origin = wire_origin_ports.iter().position(|&p| p == port_idx);
 
-        let mut best_ctrl = [p0, p0, p0, p0];
+        let mut best_curve = CubicBezier { p0, p1: p0, p2: p0, p3: p0 };
         let mut best_coarse = [CoarsePoint::default(); COARSE_STEPS + 1];
         let mut best_penalty = f32::INFINITY;
 
@@ -1427,13 +1709,14 @@ pub fn generate_path_captcha_impl(
                 PADDING + rng.random_range(0.0..(HEIGHT as f32 - 2.0 * PADDING)),
             );
 
-            let coarse = eval_coarse_bezier(p0, p1, p2, p3);
+            let curve = CubicBezier { p0, p1, p2, p3 };
+            let coarse = curve.eval_coarse();
             let (ok, penalty) =
                 check_coarse_clarity(&coarse, &accepted_coarse, shared_origin, None);
 
             if penalty < best_penalty {
                 best_penalty = penalty;
-                best_ctrl = [p0, p1, p2, p3];
+                best_curve = curve;
                 best_coarse = coarse;
             }
             if ok && penalty < 25.0 {
@@ -1441,40 +1724,35 @@ pub fn generate_path_captcha_impl(
             }
         }
 
-        let [p0, p1, p2, p3] = best_ctrl;
         accepted_coarse.push(best_coarse);
-        clear_beziers.push(best_ctrl);
+        clear_beziers.push(best_curve);
         wire_origin_ports.push(port_idx);
-        all_wires.push(sample_bezier_by_arc_length(p0, p1, p2, p3, 1.0, &mut rng));
+        all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
         dash_phases.push(rng.random_range(0.0..34.0));
         wire_modulations.push(StrokeModulation::random(&mut rng));
     }
 
     apply_underpass_swerves(&mut all_wires, UNDERPASS_CUT_RADIUS);
 
-    // Place sequential badges along each full-span wire + extra decoy badges around random arcs
+    // Place sequential badges along each full-span wire + extra decoy badges around random arcs.
     let (per_wire_badges, mut all_badges) = select_wire_badges(
         &all_wires,
         full_span_wires,
         &query_indices,
         badges_per_wire,
-        waypoint_pool,
-        &mut pool_cursor,
+        &mut waypoint_pool,
         &mut rng,
     );
     let decoy_arc_badges = select_decoy_arc_badges(
         &all_wires,
         &mut all_badges,
         extra_decoy_badges,
-        WIDTH,
-        HEIGHT,
-        PADDING,
-        waypoint_pool,
-        &mut pool_cursor,
+        CANVAS,
+        &mut waypoint_pool,
         &mut rng,
     );
 
-    // Build the correct answer and dynamic prompt matching the active configuration
+    // Build the correct answer and dynamic prompt matching the active configuration.
     let mut correct_answer = String::with_capacity(queried_count * (badges_per_wire + 1));
     for &w_idx in &query_indices {
         if let Some(badges) = per_wire_badges.get(w_idx) {
@@ -1492,7 +1770,7 @@ pub fn generate_path_captcha_impl(
     let wires_list_str = if let &[q0, q1] = query_indices.as_slice() {
         let l0 = left_labels.get(q0).copied().unwrap_or("1");
         let l1 = left_labels.get(q1).copied().unwrap_or("2");
-        format!("{} and {}", l0, l1)
+        format!("{l0} and {l1}")
     } else {
         let mut s = String::new();
         for (pos, &w_idx) in query_indices.iter().enumerate() {
@@ -1521,20 +1799,11 @@ pub fn generate_path_captcha_impl(
     };
     let prompt = if badges_per_wire == 1 {
         format!(
-            "Trace wires {}: enter each wire's waypoint character followed by its right-end character ({} chars, e.g. {}, base32 chars {:?}, the answer can be in either upper- or lowercase)",
-            wires_list_str,
-            expected_chars,
-            sample_code,
-            BASE32_ALPHABET.join("")
+            "Trace wires {wires_list_str}: enter each wire's waypoint character followed by its right-end character ({expected_chars} chars, e.g. {sample_code}, base32 chars {BASE32_ALPHABET_STR:?}, the answer can be in either upper- or lowercase)",
         )
     } else {
         format!(
-            "Trace wires {}: enter each wire's {} characters from left to right followed by its right-end character ({} chars, e.g. {}, base32 chars {:?}, the answer can be in either upper- or lowercase)",
-            wires_list_str,
-            badges_per_wire,
-            expected_chars,
-            sample_code,
-            BASE32_ALPHABET.join("")
+            "Trace wires {wires_list_str}: enter each wire's {badges_per_wire} characters from left to right followed by its right-end character ({expected_chars} chars, e.g. {sample_code}, base32 chars {BASE32_ALPHABET_STR:?}, the answer can be in either upper- or lowercase)",
         )
     };
 
@@ -1573,8 +1842,9 @@ pub fn generate_path_captcha_impl(
         for step in -half_len..=half_len {
             let s = step as f32;
             let ang = theta0 + curvature * s;
-            let x = bx + s * ang.cos();
-            let y = by + s * ang.sin();
+            let (sin_a, cos_a) = ang.sin_cos();
+            let x = bx + s * cos_a;
+            let y = by + s * sin_a;
 
             if !(grid_min_x..=grid_max_x).contains(&x) || !(grid_min_y..=grid_max_y).contains(&y) {
                 prev_pt = None;
@@ -1588,15 +1858,12 @@ pub fn generate_path_captcha_impl(
 
             if visible {
                 if let Some((px, py)) = prev_pt {
-                    let nx = -ang.sin();
-                    let ny = ang.cos();
                     let radius = modulation.radius_at((step + half_len) as f32);
                     draw_modulated_segment_mut(
                         &mut img,
                         (px, py),
                         (x, y),
-                        nx,
-                        ny,
+                        (-sin_a, cos_a),
                         radius,
                         stroke_color,
                     );
@@ -1616,7 +1883,7 @@ pub fn generate_path_captcha_impl(
         let span_y = (grid_max_y - grid_min_y).max(1.0);
         let aspect = span_x / span_y;
 
-        // Compute stratified grid dimensions (cols x rows >= bg_micro_stroke_count)
+        // Compute stratified grid dimensions (cols x rows >= bg_micro_stroke_count).
         let cols = ((bg_micro_stroke_count as f32 * aspect).sqrt().ceil() as usize).max(1);
         let rows = bg_micro_stroke_count.div_ceil(cols).max(1);
         let cell_w = span_x / (cols as f32);
@@ -1625,14 +1892,14 @@ pub fn generate_path_captcha_impl(
         let scale = BG_MICRO_STROKE_LEN_SCALE.clamp(0.25, 4.0);
 
         for idx in 0..bg_micro_stroke_count {
-            // Map idx to a stratified cell so all regions of the screen receive strokes
+            // Map idx to a stratified cell so all regions of the screen receive strokes.
             let cell_idx = (idx * cols * rows) / bg_micro_stroke_count;
             let col = cell_idx % cols;
             let row = cell_idx / cols;
             let cell_x0 = grid_min_x + (col as f32) * cell_w;
             let cell_y0 = grid_min_y + (row as f32) * cell_h;
 
-            // Try up to 6 candidates inside this cell to start in an open pocket clear of wires/badges
+            // Try up to 6 candidates inside this cell to start in an open pocket clear of wires/badges.
             let mut x = cell_x0 + 0.5 * cell_w;
             let mut y = cell_y0 + 0.5 * cell_h;
             for _ in 0..6 {
@@ -1672,7 +1939,7 @@ pub fn generate_path_captcha_impl(
 
             let mut prev_pt: Option<(f32, f32)> = None;
             for step in 0..steps {
-                // Reflect smoothly off canvas bounds instead of breaking early
+                // Reflect smoothly off canvas bounds instead of breaking early.
                 if x < grid_min_x || x > grid_max_x {
                     x = x.clamp(grid_min_x, grid_max_x);
                     theta = PI - theta;
@@ -1687,15 +1954,13 @@ pub fn generate_path_captcha_impl(
                 let visible = !gap_range.contains(&step) && pt_clear_of_badges_and_wires(x, y);
                 if visible {
                     if let Some((px, py)) = prev_pt {
-                        let nx = -theta.sin();
-                        let ny = theta.cos();
+                        let (sin_t, cos_t) = theta.sin_cos();
                         let radius = modulation.radius_at(step as f32);
                         draw_modulated_segment_mut(
                             &mut img,
                             (px, py),
                             (x, y),
-                            nx,
-                            ny,
+                            (-sin_t, cos_t),
                             radius,
                             stroke_color,
                         );
@@ -1706,20 +1971,21 @@ pub fn generate_path_captcha_impl(
                 }
 
                 theta += curvature + 0.04 * (step as f32 * wave_freq + wave_phase).sin();
-                x += theta.cos();
-                y += theta.sin();
+                let (sin_t, cos_t) = theta.sin_cos();
+                x += cos_t;
+                y += sin_t;
             }
         }
     }
 
-    // 3. Render intertwined wires with over/under bridge cuts, empty number halos, and dynamic stroke weights
+    // 3. Render intertwined wires with over/under bridge cuts, empty number halos, and dynamic stroke weights.
     for (i, ((wire, &dash_phase), modulation)) in
         all_wires.iter().zip(dash_phases.iter()).zip(wire_modulations.iter()).enumerate()
     {
         let mut prev_visible: Option<SamplePoint> = None;
 
-        for pt in wire.iter() {
-            // Cut a clean empty halo around any badge; lock wire dashes solid right outside its own badges
+        for pt in wire {
+            // Cut a clean empty halo around any badge; lock wire dashes solid right outside its own badges.
             let mut in_badge_halo = false;
             let mut near_own_badge = false;
             for b in &all_badges {
@@ -1745,7 +2011,7 @@ pub fn generate_path_captcha_impl(
                 if i == j {
                     continue;
                 }
-                // Step by 2 along 1px-sampled other_wire (max error 0.5px, cuts inner loop work in half)
+                // Step by 2 along 1px-sampled other_wire (max error 0.5px, cuts inner loop work in half).
                 for other_pt in other_wire.iter().step_by(2) {
                     if (pt.x - other_pt.x).abs() >= OVERPASS_SOLID_RADIUS
                         || (pt.y - other_pt.y).abs() >= OVERPASS_SOLID_RADIUS
@@ -1786,8 +2052,7 @@ pub fn generate_path_captcha_impl(
                         &mut img,
                         (prev.x, prev.y),
                         (pt.x, pt.y),
-                        pt.nx,
-                        pt.ny,
+                        (pt.nx, pt.ny),
                         radius,
                         stroke_color,
                     );
@@ -1799,10 +2064,7 @@ pub fn generate_path_captcha_impl(
         }
     }
 
-    let font_data = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/minimal.ttf"));
-    let font = FontRef::try_from_slice(font_data).map_err(|_| {
-        zenwebp::EncodeError::IoError(std::io::Error::other("Error loading embedded font"))
-    })?;
+    let mut glyph_renderer = GlyphRenderer::new(EMBEDDED_FONT_DATA)?;
     let port_px_scale = 20.0_f32;
     let badge_px_scale = 19.5_f32;
 
@@ -1815,113 +2077,117 @@ pub fn generate_path_captcha_impl(
         draw_filled_circle_mut(&mut img, (badge.x, badge.y), 10, halo_fill);
 
         let tangent_angle = badge.ty.atan2(badge.tx);
-        draw_distorted_glyph_mut(
+        glyph_renderer.draw_distorted_glyph_mut(
             &mut img,
-            &font,
-            badge.digit,
-            badge.x,
-            badge.y,
-            badge_px_scale,
-            tangent_angle,
-            glyph_fg,
+            GlyphSpec {
+                text: badge.digit,
+                center: (badge.x, badge.y),
+                base_px_scale: badge_px_scale,
+                tangent_angle,
+                fg_color: glyph_fg,
+            },
             &mut rng,
         );
     }
 
-    // Draw randomized left port labels (real ports 1..=real_wires and decoy ports real_wires+1..=total_left_ports)
-    for (&(lx, ly), &label) in left_port_coords.iter().zip(left_labels.iter()) {
-        let cx = (lx + 5.0).round() as i32;
-        let cy = ly.round() as i32;
-        if rng.random_bool(0.45) {
-            draw_filled_circle_mut(&mut img, (cx, cy), 10, stroke_color);
-            draw_distorted_glyph_mut(
-                &mut img,
-                &font,
-                label,
-                cx,
-                cy,
-                port_px_scale,
-                0.0,
-                bg_color,
-                &mut rng,
-            );
-        } else {
-            draw_distorted_glyph_mut(
-                &mut img,
-                &font,
-                label,
-                cx,
-                cy,
-                port_px_scale,
-                0.0,
-                stroke_color,
-                &mut rng,
-            );
-        }
-    }
-
-    // Draw randomized right port labels (randomly selected from BASE32_ALPHABET)
-    for (&(rx, ry), &label) in right_port_coords.iter().zip(right_labels.iter()) {
-        let cx = (rx + 5.0).round() as i32;
-        let cy = ry.round() as i32;
-        if rng.random_bool(0.45) {
-            draw_filled_circle_mut(&mut img, (cx, cy), 10, stroke_color);
-            draw_distorted_glyph_mut(
-                &mut img,
-                &font,
-                label,
-                cx,
-                cy,
-                port_px_scale,
-                0.0,
-                bg_color,
-                &mut rng,
-            );
-        } else {
-            draw_distorted_glyph_mut(
-                &mut img,
-                &font,
-                label,
-                cx,
-                cy,
-                port_px_scale,
-                0.0,
-                stroke_color,
-                &mut rng,
-            );
-        }
-    }
+    // Draw randomized left and right port labels.
+    let port_style = PortStyle { px_scale: port_px_scale, stroke_color, bg_color };
+    draw_port_labels(
+        &mut img,
+        &mut glyph_renderer,
+        &left_port_coords,
+        left_labels,
+        port_style,
+        &mut rng,
+    );
+    draw_port_labels(
+        &mut img,
+        &mut glyph_renderer,
+        &right_port_coords,
+        right_labels,
+        port_style,
+        &mut rng,
+    );
 
     let webp_bytes = EncodeRequest::lossless(
-        // "cargo bench image_generation/generate_path_captcha" is now 5 ms
-        // instead of 15 ms with defaults
+        // Fastest lossless settings keep image generation around ~5ms instead of ~15ms.
         &LosslessConfig::new().with_quality(0.0).with_method(0),
         &img,
         PixelLayout::Rgb8,
         WIDTH,
         HEIGHT,
     )
-    .encode()?;
+    .encode()
+    .map_err(|err| CaptchaError::WebpEncode(Box::new(err)))?;
 
-    let challenge = CaptchaChallenge {
-        webp_bytes,
-        prompt: prompt.clone(),
-        correct_answer: correct_answer.clone(),
-    };
-
-    let debug_challenge = if debug_overlay {
+    if debug_overlay {
         draw_debug_overlay(&mut img, &clear_beziers, &per_wire_badges, &query_indices);
         let debug_webp_bytes =
             EncodeRequest::lossless(&LosslessConfig::new(), &img, PixelLayout::Rgb8, WIDTH, HEIGHT)
-                .encode()?;
-        Some(CaptchaChallenge {
-            webp_bytes: debug_webp_bytes,
+                .encode()
+                .map_err(|err| CaptchaError::WebpEncode(Box::new(err)))?;
+        let challenge = CaptchaChallenge {
+            webp_bytes,
             prompt: prompt.clone(),
             correct_answer: correct_answer.clone(),
-        })
+        };
+        let debug_challenge =
+            CaptchaChallenge { webp_bytes: debug_webp_bytes, prompt, correct_answer };
+        Ok((challenge, Some(debug_challenge)))
     } else {
-        None
-    };
+        let challenge = CaptchaChallenge { webp_bytes, prompt, correct_answer };
+        Ok((challenge, None))
+    }
+}
 
-    Ok((challenge, debug_challenge))
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests panic immediately on unexpected failures")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base32_alphabet_constant_matches_array() {
+        assert_eq!(BASE32_ALPHABET.concat(), BASE32_ALPHABET_STR);
+    }
+
+    #[test]
+    fn embedded_font_rasterizes_all_captcha_glyphs() {
+        let mut renderer = GlyphRenderer::new(EMBEDDED_FONT_DATA).unwrap();
+        for symbol in BASE32_ALPHABET.iter().chain(LEFT_PORT_LABELS.iter()) {
+            let ch = symbol.chars().next().unwrap();
+            let (gw, gh) = renderer
+                .rasterize_char(ch, 20.0)
+                .unwrap_or_else(|| unreachable!("missing glyph for {ch:?}"));
+            assert!(gw >= 3 && gh >= 6, "glyph {ch:?} bounds too small: {gw}x{gh}");
+            let max_cov = renderer.alpha_buf.iter().copied().fold(0.0_f32, f32::max);
+            assert!(max_cov > 0.5, "glyph {ch:?} rendered empty coverage ({max_cov})");
+        }
+    }
+
+    #[test]
+    fn hardness_from_str_parses_aliases_and_rejects_invalid() {
+        assert_eq!("easy".parse::<Hardness>(), Ok(Hardness::Easy));
+        assert_eq!("MED".parse::<Hardness>(), Ok(Hardness::Medium));
+        assert_eq!(" 3 ".parse::<Hardness>(), Ok(Hardness::Hard));
+        assert_eq!("extreme".parse::<Hardness>(), Err(ParseHardnessError));
+    }
+
+    #[test]
+    fn generate_path_captcha_all_hardness_levels() {
+        for level in [Hardness::Easy, Hardness::Medium, Hardness::Hard] {
+            let challenge = generate_path_captcha(level).unwrap();
+            assert!(!challenge.webp_bytes.is_empty());
+            let (queried, badges_per_wire, _) = level.query_config();
+            assert_eq!(challenge.correct_answer.len(), queried * (badges_per_wire + 1));
+            assert!(challenge.prompt.starts_with("Trace wires "));
+        }
+    }
+
+    #[test]
+    fn generate_path_captcha_with_debug_overlay_produces_distinct_images() {
+        let (clean, debug) = generate_path_captcha_with_debug_overlay(Hardness::Easy).unwrap();
+        assert_eq!(clean.prompt, debug.prompt);
+        assert_eq!(clean.correct_answer, debug.correct_answer);
+        assert_ne!(clean.webp_bytes, debug.webp_bytes);
+    }
 }

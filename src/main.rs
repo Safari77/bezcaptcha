@@ -1,3 +1,5 @@
+//! Axum HTTP server serving path-tracing CAPTCHA challenges and verification endpoints.
+
 use std::{env, error::Error, sync::Arc};
 
 use axum::{
@@ -8,8 +10,8 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bezcaptcha::{
-    AppState, CHALLENGE_TTL_SECS, ChallengeResponse, DEFAULT_MAX_SPENT_NONCES, VerifyRequest,
-    VerifyResponse,
+    AppState, CHALLENGE_TTL_SECS, ChallengeResponse, DEFAULT_MAX_FAILED_ATTEMPTS,
+    DEFAULT_MAX_SPENT_NONCES, VerifyRequest, VerifyResponse,
     captcha::{Hardness, generate_path_captcha},
     create_captcha_token, current_unix_time, verify_captcha_token,
 };
@@ -28,19 +30,19 @@ async fn get_challenge_handler(
 ) -> Result<Json<ChallengeResponse>, StatusCode> {
     let hardness = query.hardness.unwrap_or(state.hardness);
 
-    // Run CPU-intensive curve sampling and WebP encoding on Tokio's blocking threadpool
+    // Run CPU-intensive curve sampling and WebP encoding on Tokio's blocking threadpool.
     let challenge = tokio::task::spawn_blocking(move || generate_path_captcha(hardness))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let now = current_unix_time();
-    let expires_at = now + CHALLENGE_TTL_SECS;
+    let expires_at = now.saturating_add(CHALLENGE_TTL_SECS);
     let token =
         create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness);
 
     let base64_webp = BASE64.encode(&challenge.webp_bytes);
-    let image_data_url = format!("data:image/webp;base64,{}", base64_webp);
+    let image_data_url = format!("data:image/webp;base64,{base64_webp}");
 
     Ok(Json(ChallengeResponse {
         prompt: challenge.prompt,
@@ -58,18 +60,20 @@ async fn verify_challenge_handler(
     let now = current_unix_time();
 
     match verify_captcha_token(&req.answer, &req.token, &state, now) {
-        Ok(()) => (StatusCode::OK, Json(VerifyResponse { valid: true, reason: "Verified" })),
-        Err(reason) => (StatusCode::BAD_REQUEST, Json(VerifyResponse { valid: false, reason })),
+        Ok(()) => (StatusCode::OK, Json(VerifyResponse { valid: true, reason: "verified" })),
+        Err(err) => {
+            (StatusCode::BAD_REQUEST, Json(VerifyResponse { valid: false, reason: err.as_str() }))
+        }
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // Generate a fresh 256-bit secret key on startup (or load from an environment variable)
+    // Generate a fresh 256-bit secret key on startup (or load from an environment variable).
     let mut secret = [0u8; 32];
     rand::rng().fill_bytes(&mut secret);
 
-    // Configure default hardness from CLI arg or CAPTCHA_HARDNESS env var (defaults to Hard)
+    // Configure default hardness from CLI arg or CAPTCHA_HARDNESS env var (defaults to Hard).
     let hardness = match env::args().nth(1).or_else(|| env::var("CAPTCHA_HARDNESS").ok()) {
         Some(val) => val.parse::<Hardness>()?,
         None => Hardness::default(),
@@ -79,7 +83,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         secret,
         DEFAULT_MAX_SPENT_NONCES,
         hardness,
-        5, // Maximum failed attempts per token
+        DEFAULT_MAX_FAILED_ATTEMPTS,
     );
 
     let app = Router::new()
@@ -89,7 +93,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
 
-    println!("CAPTCHA server listening on http://127.0.0.1:3000 (default hardness: {})", hardness);
+    println!("CAPTCHA server listening on http://127.0.0.1:3000 (default hardness: {hardness})");
     axum::serve(listener, app).await?;
     Ok(())
 }
