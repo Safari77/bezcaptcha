@@ -7,7 +7,6 @@ feature-depth = 1
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
 ignore = [
-    "RUSTSEC-2026-0192",
     "RUSTSEC-2024-0436",
 ]
 git-fetch-with-cli = false
