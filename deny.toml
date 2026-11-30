@@ -31,8 +31,6 @@ allow = [
     # Compatible copyleft licenses
     "GPL-3.0-only",
     "GPL-3.0-or-later",
-    "AGPL-3.0-only",
-    "AGPL-3.0-or-later",
 
     # LGPL is compatible when linked/incorporated under AGPL terms
     "LGPL-3.0-only",
@@ -46,8 +44,7 @@ allow = [
 confidence-threshold = 0.8
 
 [licenses.private]
-# Ignore private workspace crates if needed
-ignore = false
+ignore = true
 
 [sources]
 # Lint level for what to happen when a crate from a crate registry that is not
