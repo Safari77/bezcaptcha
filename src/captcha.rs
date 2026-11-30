@@ -4,7 +4,7 @@
 use std::{f32::consts::PI, fmt, str::FromStr};
 
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
-use image::{Rgb, RgbImage};
+use image::{ExtendedColorType, Rgb, RgbImage, codecs::webp::WebPEncoder};
 use imageproc::{
     drawing::{draw_antialiased_line_segment_mut, draw_filled_circle_mut},
     pixelops::interpolate,
@@ -16,7 +16,6 @@ use skrifa::{
     instance::{LocationRef, Size},
     outline::{DrawSettings, OutlinePen},
 };
-use zenwebp::{EncodeRequest, LosslessConfig, PixelLayout};
 
 // === Configurable tuning constants for Hardness::Hard ===
 // Adjusting these constants automatically tunes vertical port padding, decoy wire count,
@@ -2109,23 +2108,11 @@ pub fn generate_path_captcha_impl(
         &mut rng,
     );
 
-    let webp_bytes = EncodeRequest::lossless(
-        // Fastest lossless settings keep image generation around ~5ms instead of ~15ms.
-        &LosslessConfig::new().with_quality(0.0).with_method(0),
-        &img,
-        PixelLayout::Rgb8,
-        WIDTH,
-        HEIGHT,
-    )
-    .encode()
-    .map_err(|err| CaptchaError::WebpEncode(Box::new(err)))?;
+    let webp_bytes = encode_webp(&img)?;
 
     if debug_overlay {
         draw_debug_overlay(&mut img, &clear_beziers, &per_wire_badges, &query_indices);
-        let debug_webp_bytes =
-            EncodeRequest::lossless(&LosslessConfig::new(), &img, PixelLayout::Rgb8, WIDTH, HEIGHT)
-                .encode()
-                .map_err(|err| CaptchaError::WebpEncode(Box::new(err)))?;
+        let debug_webp_bytes = encode_webp(&img)?;
         let challenge = CaptchaChallenge {
             webp_bytes,
             prompt: prompt.clone(),
@@ -2138,6 +2125,14 @@ pub fn generate_path_captcha_impl(
         let challenge = CaptchaChallenge { webp_bytes, prompt, correct_answer };
         Ok((challenge, None))
     }
+}
+
+fn encode_webp(img: &RgbImage) -> Result<Vec<u8>, CaptchaError> {
+    let mut webp_bytes = Vec::with_capacity(16 * 1024);
+    WebPEncoder::new_lossless(&mut webp_bytes)
+        .encode(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgb8)
+        .map_err(|err| CaptchaError::WebpEncode(Box::new(err)))?;
+    Ok(webp_bytes)
 }
 
 #[cfg(test)]
@@ -2176,7 +2171,12 @@ mod tests {
     fn generate_path_captcha_all_hardness_levels() {
         for level in [Hardness::Easy, Hardness::Medium, Hardness::Hard] {
             let challenge = generate_path_captcha(level).unwrap();
-            assert!(!challenge.webp_bytes.is_empty());
+            let decoded = image::load_from_memory_with_format(
+                &challenge.webp_bytes,
+                image::ImageFormat::WebP,
+            )
+            .unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (460, 270));
             let (queried, badges_per_wire, _) = level.query_config();
             assert_eq!(challenge.correct_answer.len(), queried * (badges_per_wire + 1));
             assert!(challenge.prompt.starts_with("Trace wires "));

@@ -7,7 +7,7 @@ Guidance for coding agents working in `bezcaptcha`.
 Single-crate Rust (edition 2024, nightly toolchain) library and Axum server for stateless-token, replay-protected path-tracing CAPTCHAs:
 
 - `src/lib.rs` — SHAKE256 dual-MAC token issuance/verification, bounded `AttemptStore` / `SpentNonceStore`, `AppState`, `VerifyError`, and HTTP DTOs.
-- `src/captcha.rs` — Arc-length resampled cubic Bézier generation, harmonic Fourier jitter, 3D bridge weaves, underpass swerves, `skrifa` + `ab_glyph_rasterizer` glyph rendering, `CaptchaError`, and lossless WebP encoding (`zenwebp`).
+- `src/captcha.rs` — Arc-length resampled cubic Bézier generation, harmonic Fourier jitter, 3D bridge weaves, underpass swerves, `skrifa` + `ab_glyph_rasterizer` glyph rendering, `CaptchaError`, and lossless WebP encoding (`image` with `webp` / `image-webp`).
 - `src/main.rs` — Production Axum HTTP server (`/api/captcha/challenge`, `/api/captcha/verify`).
 - `src/bin/main_debug.rs` — Debug server returning ground-truth answers and optional `?debug_overlay=true`.
 - `src/bin/test_captcha.rs` — End-to-end generator and verification CLI (writes `test_captcha_*.webp` into the current working directory; run from a temporary directory to avoid polluting the repo root).
@@ -32,12 +32,12 @@ Single-crate Rust (edition 2024, nightly toolchain) library and Axum server for 
   - Always verify `issue_mac` in constant time (`subtle::ConstantTimeEq`) *before* locking `attempts` or `spent_nonces`, so forged tokens cannot pollute or exhaust bounded stores.
   - Redact `AppState.mac_secret` in `Debug` output and never log secrets.
 - **Public API hygiene**:
-  - Return domain error types (`VerifyError`, `CaptchaError`, `ParseHardnessError`) without leaking third-party error types (`zenwebp`, `skrifa`) in public signatures.
+  - Return domain error types (`VerifyError`, `CaptchaError`, `ParseHardnessError`) without leaking third-party error types (`image`, `skrifa`) in public signatures.
   - Keep all public types `Send + Sync` (guarded by compile-time assertions in `src/lib.rs`) and document all public items with `# Errors` sections where fallible.
 - **Font & rendering (`src/captcha.rs`)**:
   - `assets/minimal.ttf` omits `name`, `post`, and `OS/2` tables; derive scaling from `head`/`hhea` metrics (`units_per_em / (ascent - descent)`) and flip Y from font space (Y-up) to image space (Y-down).
   - Reuse outline, rasterizer, and alpha buffers across glyphs inside `GlyphRenderer` to avoid per-glyph allocations.
-  - Keep `BASE32_ALPHABET` and `BASE32_ALPHABET_STR` in sync, keep queried wire numbers sorted ascending in prompts, and keep `LosslessConfig::new().with_quality(0.0).with_method(0)` for fast WebP encoding.
+  - Keep `BASE32_ALPHABET` and `BASE32_ALPHABET_STR` in sync, keep queried wire numbers sorted ascending in prompts, and encode lossless WebP via `image::codecs::webp::WebPEncoder`.
 - **Solver boundary**: If `assets/solver.py` solves the CAPTCHA, harden `src/captcha.rs` without hurting human legibility; if `solver.py` fails to solve it, fix `solver.py`, not `src/captcha.rs`.
 
 ## Verification Workflow
