@@ -1,9 +1,15 @@
 //! Criterion benchmarks for CAPTCHA image generation and token operations.
 
-#![expect(clippy::unwrap_used, reason = "benchmarks abort immediately if CAPTCHA generation fails")]
+#![expect(
+    clippy::unwrap_used,
+    reason = "benchmarks abort immediately if CAPTCHA generation or verification fails"
+)]
+
+use std::cell::Cell;
 
 use bezcaptcha::{
-    AppState, Hardness, captcha::generate_path_captcha, create_captcha_token, verify_captcha_token,
+    AppState, DEFAULT_MAX_SPENT_NONCES, Hardness, captcha::generate_path_captcha,
+    create_captcha_token, verify_captcha_token,
 };
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 
@@ -24,7 +30,7 @@ fn bench_token_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("token_operations");
     let secret = [0x5au8; 32];
     let hardness = Hardness::default();
-    let state = AppState::with_capacity_and_hardness(secret, 200_000, hardness);
+    let state = AppState::with_capacity_and_hardness(secret, DEFAULT_MAX_SPENT_NONCES, hardness);
     let now_unix = 1_700_000_000;
     let expires_at_unix = now_unix + 60;
 
@@ -53,13 +59,22 @@ fn bench_token_operations(c: &mut Criterion) {
         });
     });
 
-    // Profile valid token verification using iter_batched to provide a fresh, unspent token per iteration.
+    // Profile valid token verification across monotonic timestamps (500 redemptions/sec -> 30k/bucket,
+    // max 90k active across 3 buckets) so SpentNonceStore rotates cleanly and every iteration succeeds.
+    let issued_seq = Cell::new(0u64);
     group.bench_function("verify_valid_token_success", |b| {
         b.iter_batched(
-            || create_captcha_token("73B49E", expires_at_unix, &secret, hardness).unwrap(),
-            |token| {
-                let _ =
-                    std::hint::black_box(verify_captcha_token("73B49E", &token, &state, now_unix));
+            || {
+                let seq = issued_seq.get();
+                issued_seq.set(seq + 1);
+                let sample_now = now_unix + (seq / 500);
+                let token =
+                    create_captcha_token("73B49E", sample_now + 60, &secret, hardness).unwrap();
+                (token, sample_now)
+            },
+            |(token, sample_now)| {
+                std::hint::black_box(verify_captcha_token("73B49E", &token, &state, sample_now))
+                    .unwrap();
             },
             BatchSize::SmallInput,
         );
