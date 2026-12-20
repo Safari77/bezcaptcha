@@ -4,7 +4,7 @@ import io
 import os
 import re
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import requests
@@ -103,7 +103,7 @@ class BezierCaptchaSolver:
                     cy, cx = 0.5 * (ys.min() + ys.max()), 0.5 * (xs.min() + xs.max())
 
                     # Generate sheared and rotated variants matching draw_distorted_glyph_mut
-                    for rot_deg in [-10.0, -5.0, 0.0, 5.0, 10.0]:
+                    for rot_deg in [-18.0, -10.0, -5.0, 0.0, 5.0, 10.0, 18.0]:
                         theta = np.deg2rad(rot_deg)
                         cos_t, sin_t = np.cos(theta), np.sin(theta)
                         for shx_deg in [-15.0, -8.0, 0.0, 8.0, 15.0]:
@@ -209,9 +209,12 @@ class BezierCaptchaSolver:
             )
             iou = float(np.max(inter / np.maximum(union, 1.0)))
 
-            # Aspect ratio sanity check for narrow vs wide glyphs
-            if ch == "1" and aspect > 0.72:
-                iou *= 0.85
+            # Aspect ratio sanity check for narrow upright vs horizontal strokes
+            if ch == "1":
+                if aspect > 0.95:
+                    iou = 0.0
+                elif aspect > 0.72:
+                    iou *= 0.85
             scores[ch] = iou
 
         return scores
@@ -222,7 +225,7 @@ class BezierCaptchaSolver:
         scores = self._score_crop_candidates(crop, templates, candidates)
         if not scores:
             return None
-        best_char = max(scores, key=scores.get)
+        best_char = max(scores, key=lambda k: scores[k])
         return best_char if scores[best_char] > 0.18 else None
 
     def _find_inverted_circles(self, dist_from_bg: np.ndarray) -> List[Tuple[int, int]]:
@@ -417,30 +420,59 @@ class BezierCaptchaSolver:
 
         return left_ports, right_ports, inverted_centers
 
+    @staticmethod
+    def _has_opposing_collar_locks(core_stroke: np.ndarray, icx: int, icy: int) -> bool:
+        """
+        Verifies solid entry/exit wire or decoy-arc locks outside the 10.5px badge halo
+        (10.8px <= r <= 15.65px) across at least two directions separated by >= 75 degrees.
+        """
+        y0, y1 = max(0, icy - 16), min(HEIGHT, icy + 17)
+        x0, x1 = max(0, icx - 16), min(WIDTH, icx + 17)
+        yy, xx = np.ogrid[y0 - icy : y1 - icy, x0 - icx : x1 - icx]
+        r2 = xx * xx + yy * yy
+        collar_mask = (r2 >= 116) & (r2 <= 245) & core_stroke[y0:y1, x0:x1]
+        cys, cxs = np.where(collar_mask)
+        if len(cxs) < 6:
+            return False
+
+        dx = (cxs + x0 - icx).astype(np.float32)
+        dy = (cys + y0 - icy).astype(np.float32)
+        norms = np.maximum(np.hypot(dx, dy), 1e-4)
+        ux = dx / norms
+        uy = dy / norms
+        dots = np.outer(ux, ux) + np.outer(uy, uy)
+        return bool(np.min(dots) <= 0.26)
+
     def find_all_badges(
         self,
         stroke_mask: np.ndarray,
         dist_from_bg: np.ndarray,
         inverted_centers: List[Tuple[int, int]],
-        excluded_chars: Optional[set] = None,
-    ) -> List[Dict]:
+        excluded_chars: Optional[Set[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """
         Locates both normal-contrast and inverted-contrast waypoint badges in the central area.
         """
-        badges: List[Dict] = []
+        badges: List[Dict[str, Any]] = []
         candidate_alphabet = [
             c for c in BASE32_ALPHABET if not excluded_chars or c not in excluded_chars
         ]
         if not candidate_alphabet:
             candidate_alphabet = BASE32_ALPHABET
 
+        core_stroke = dist_from_bg > 110.0
+        glyph_stroke = (dist_from_bg > 85.0) & stroke_mask
+
         # 1. Inverted-contrast badges (radius 10 dark circle with light glyph at (badge.x, badge.y))
-        clean_stroke = stroke_mask.copy()
+        clean_glyph_stroke = glyph_stroke.copy()
+        clean_core_stroke = core_stroke.copy()
         for icx, icy in inverted_centers:
             y0, y1 = max(0, icy - 11), min(HEIGHT, icy + 12)
             x0, x1 = max(0, icx - 11), min(WIDTH, icx + 12)
             yy, xx = np.ogrid[y0 - icy : y1 - icy, x0 - icx : x1 - icx]
-            clean_stroke[y0:y1, x0:x1][xx * xx + yy * yy <= 125] = False
+            inv_disk = xx * xx + yy * yy <= 125
+            clean_glyph_stroke[y0:y1, x0:x1][inv_disk] = False
+            clean_core_stroke[y0:y1, x0:x1][inv_disk] = False
 
             if 36 <= icx <= WIDTH - 36:
                 crop = self._extract_glyph_at(icx, icy, dist_from_bg, inverted=True)
@@ -448,7 +480,7 @@ class BezierCaptchaSolver:
                     scores = self._score_crop_candidates(
                         crop, self.badge_templates, candidate_alphabet
                     )
-                    best_ch = max(scores, key=scores.get)
+                    best_ch = max(scores, key=lambda k: scores[k])
                     badges.append(
                         {
                             "char": best_ch,
@@ -459,11 +491,12 @@ class BezierCaptchaSolver:
                         }
                     )
 
-        # 2. Normal-contrast badges: dark glyph isolated inside a radius-10.5 light halo
-        labeled, num_features = label(clean_stroke)
+        # 2. Normal-contrast badges: dark glyph isolated inside an empty radius-10.5 light halo
+        # with opposing solid entry/exit stroke locks in the surrounding collar.
+        labeled, num_features = label(clean_glyph_stroke)
         for feat_idx in range(1, num_features + 1):
             ys, xs = np.where(labeled == feat_idx)
-            if len(xs) < 6 or len(xs) > 260:
+            if len(xs) < 8 or len(xs) > 220:
                 continue
 
             min_x, max_x = int(np.min(xs)), int(np.max(xs))
@@ -476,28 +509,35 @@ class BezierCaptchaSolver:
             if cx <= 38.0 or cx >= WIDTH - 38.0 or cy <= 14.0 or cy >= HEIGHT - 14.0:
                 continue
 
-            if 6 <= h <= 24 and 3 <= w <= 22:
-                # Verify that the component is surrounded by a clear halo (radius ~9-10.5)
-                # and isn't just a short background micro-stroke segment
+            if 7 <= h <= 22 and 3 <= w <= 20:
                 icx, icy = int(round(cx)), int(round(cy))
                 y0, y1 = max(0, icy - 11), min(HEIGHT, icy + 12)
                 x0, x1 = max(0, icx - 11), min(WIDTH, icx + 12)
                 yy, xx = np.ogrid[y0 - icy : y1 - icy, x0 - icx : x1 - icx]
                 r2 = xx * xx + yy * yy
-                moat = (r2 >= 68) & (r2 <= 108)
-                moat_pixels = clean_stroke[y0:y1, x0:x1][moat]
-                if len(moat_pixels) > 0 and np.mean(moat_pixels) > 0.12:
+
+                # Halo interior (r <= 10.0) cannot contain any foreign stroke component.
+                halo_labels = labeled[y0:y1, x0:x1][r2 <= 100]
+                if np.any((halo_labels != 0) & (halo_labels != feat_idx)):
                     continue
 
-                if any(np.hypot(cx - b["x"], cy - b["y"]) < 16.0 for b in badges):
+                # Outer halo moat (8.83 <= r <= 10.30) stays clear of dark core strokes.
+                moat = (r2 >= 78) & (r2 <= 106)
+                if int(np.count_nonzero(clean_core_stroke[y0:y1, x0:x1][moat])) > 2:
                     continue
 
-                crop = clean_stroke[min_y : max_y + 1, min_x : max_x + 1]
+                if not self._has_opposing_collar_locks(clean_core_stroke, icx, icy):
+                    continue
+
+                if any(np.hypot(cx - b["x"], cy - b["y"]) < 18.0 for b in badges):
+                    continue
+
+                comp_crop = labeled[min_y : max_y + 1, min_x : max_x + 1] == feat_idx
                 scores = self._score_crop_candidates(
-                    crop, self.badge_templates, candidate_alphabet
+                    comp_crop, self.badge_templates, candidate_alphabet
                 )
-                best_ch = max(scores, key=scores.get)
-                if scores[best_ch] > 0.20:
+                best_ch = max(scores, key=lambda k: scores[k])
+                if scores[best_ch] > 0.38:
                     badges.append(
                         {
                             "char": best_ch,
@@ -505,6 +545,8 @@ class BezierCaptchaSolver:
                             "x": float(cx),
                             "y": float(cy),
                             "inverted": False,
+                            "bbox": (min_x, min_y, max_x + 1, max_y + 1),
+                            "comp_mask": comp_crop,
                         }
                     )
 
@@ -513,7 +555,7 @@ class BezierCaptchaSolver:
     def _build_wire_mask(
         self,
         core_stroke: np.ndarray,
-        badges: List[Dict],
+        badges: List[Dict[str, Any]],
         left_ports: Dict[str, Tuple[float, float]],
         right_ports: Dict[str, Tuple[float, float]],
     ) -> np.ndarray:
@@ -523,11 +565,23 @@ class BezierCaptchaSolver:
         wire_mask = core_stroke.copy()
 
         for b in badges:
-            bx, by = int(round(b["x"])), int(round(b["y"]))
-            y0, y1 = max(0, by - 11), min(HEIGHT, by + 12)
-            x0, x1 = max(0, bx - 11), min(WIDTH, bx + 12)
-            yy, xx = np.ogrid[y0 - by : y1 - by, x0 - bx : x1 - bx]
-            wire_mask[y0:y1, x0:x1][xx * xx + yy * yy <= 112] = False
+            if not b.get("inverted", False) and "bbox" in b and "comp_mask" in b:
+                x0, y0, x1, y1 = b["bbox"]
+                pad_x0, pad_y0 = max(0, x0 - 1), max(0, y0 - 1)
+                pad_x1, pad_y1 = min(WIDTH, x1 + 1), min(HEIGHT, y1 + 1)
+                local_mask = np.zeros((pad_y1 - pad_y0, pad_x1 - pad_x0), dtype=bool)
+                local_mask[y0 - pad_y0 : y1 - pad_y0, x0 - pad_x0 : x1 - pad_x0] = b[
+                    "comp_mask"
+                ]
+                wire_mask[pad_y0:pad_y1, pad_x0:pad_x1][
+                    binary_dilation(local_mask, iterations=1)
+                ] = False
+            else:
+                bx, by = int(round(b["x"])), int(round(b["y"]))
+                y0, y1 = max(0, by - 11), min(HEIGHT, by + 12)
+                x0, x1 = max(0, bx - 11), min(WIDTH, bx + 12)
+                yy, xx = np.ogrid[y0 - by : y1 - by, x0 - bx : x1 - bx]
+                wire_mask[y0:y1, x0:x1][xx * xx + yy * yy <= 112] = False
 
         for px, py in left_ports.values():
             lx, ly = int(round(px - 13.0)), int(round(py))
@@ -549,7 +603,7 @@ class BezierCaptchaSolver:
         self,
         start_pt: Tuple[float, float],
         wire_mask: np.ndarray,
-        all_badges: List[Dict],
+        all_badges: List[Dict[str, Any]],
         right_ports: Dict[str, Tuple[float, float]],
         expected_digits: int,
     ) -> Tuple[List[str], str]:
@@ -745,9 +799,10 @@ class BezierCaptchaSolver:
             all_final = [(0.0, sx, sy, 1.0, 0.0, (), [(sx, sy)])]
 
         # Score final trajectories by port proximity, badge count match, and path smoothness
-        best_traj = None
+        _, fx0, fy0, _, _, b_tup0, hist0 = all_final[0]
+        best_traj = (fx0, fy0, b_tup0, hist0)
         best_total_score = -1e9
-        for sc, fx, fy, fvx, fvy, b_tup, hist in all_final:
+        for sc, fx, fy, _fvx, _fvy, b_tup, hist in all_final:
             port_dist = min(
                 (np.hypot(fx - px, fy - py) for px, py in right_ports.values()),
                 default=50.0,
