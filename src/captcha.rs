@@ -621,6 +621,46 @@ struct GlyphRenderer<'a> {
     alpha_buf: Vec<f32>,
 }
 
+#[inline]
+fn sample_alpha_bilinear(alpha_buf: &[f32], dims: (usize, usize), sx: f32, sy: f32) -> Option<f32> {
+    let (gw_usize, gh_usize) = dims;
+    let (gw, gh) = (gw_usize as i32, gh_usize as i32);
+
+    if sx <= -1.0 || sx >= gw as f32 || sy <= -1.0 || sy >= gh as f32 {
+        return None;
+    }
+
+    let x0 = sx.floor() as i32;
+    let y0 = sy.floor() as i32;
+    let fx = sx - (x0 as f32);
+    let fy = sy - (y0 as f32);
+
+    let (c00, c10, c01, c11) = if x0 >= 0 && x0 + 1 < gw && y0 >= 0 && y0 + 1 < gh {
+        let row0 = (y0 as usize) * gw_usize + (x0 as usize);
+        let row1 = row0 + gw_usize;
+        (
+            alpha_buf.get(row0).copied().unwrap_or(0.0),
+            alpha_buf.get(row0 + 1).copied().unwrap_or(0.0),
+            alpha_buf.get(row1).copied().unwrap_or(0.0),
+            alpha_buf.get(row1 + 1).copied().unwrap_or(0.0),
+        )
+    } else {
+        let fetch = |x: i32, y: i32| -> f32 {
+            if x < 0 || x >= gw || y < 0 || y >= gh {
+                0.0
+            } else {
+                let idx = (y as usize) * gw_usize + (x as usize);
+                alpha_buf.get(idx).copied().unwrap_or(0.0)
+            }
+        };
+        (fetch(x0, y0), fetch(x0 + 1, y0), fetch(x0, y0 + 1), fetch(x0 + 1, y0 + 1))
+    };
+
+    let c0 = c00 + fx * (c10 - c00);
+    let c1 = c01 + fx * (c11 - c01);
+    Some((c0 + fy * (c1 - c0)).clamp(0.0, 1.0))
+}
+
 impl<'a> GlyphRenderer<'a> {
     fn new(font_data: &'a [u8]) -> Result<Self, CaptchaError> {
         let font = FontRef::new(font_data).map_err(|err| CaptchaError::FontLoad(Box::new(err)))?;
@@ -771,31 +811,16 @@ impl<'a> GlyphRenderer<'a> {
                     continue;
                 }
 
-                // Map destination offset (dx, dy) back into source glyph space (sx, sy).
+                // Map destination pixel center offset (dx, dy) into texel-center glyph space (sx, sy).
                 let rx = dx as f32;
-                let sx = inv00 * rx + inv01 * ry + half_w;
-                let sy = inv10 * rx + inv11 * ry + half_h;
+                let sx = inv00 * rx + inv01 * ry + half_w - 0.5;
+                let sy = inv10 * rx + inv11 * ry + half_h - 0.5;
 
-                if sx < 0.0 || sx >= (gw - 1) as f32 || sy < 0.0 || sy >= (gh - 1) as f32 {
+                let Some(raw_cov) =
+                    sample_alpha_bilinear(&self.alpha_buf, (gw_usize, gh_usize), sx, sy)
+                else {
                     continue;
-                }
-
-                // Bilinear interpolation of glyph coverage.
-                let x0 = sx.floor() as usize;
-                let y0 = sy.floor() as usize;
-                let fx = sx - (x0 as f32);
-                let fy = sy - (y0 as f32);
-
-                let row0 = y0 * gw_usize + x0;
-                let row1 = row0 + gw_usize;
-                let c00 = self.alpha_buf.get(row0).copied().unwrap_or(0.0);
-                let c10 = self.alpha_buf.get(row0 + 1).copied().unwrap_or(0.0);
-                let c01 = self.alpha_buf.get(row1).copied().unwrap_or(0.0);
-                let c11 = self.alpha_buf.get(row1 + 1).copied().unwrap_or(0.0);
-
-                let c0 = c00 + fx * (c10 - c00);
-                let c1 = c01 + fx * (c11 - c01);
-                let raw_cov = (c0 + fy * (c1 - c0)).clamp(0.0, 1.0);
+                };
 
                 // Boost coverage curve so thin features (like lowercase 'r') stay bold, especially on dark halos.
                 let coverage = if is_light_fg {
@@ -1365,24 +1390,37 @@ fn select_wire_badges<R: Rng>(
             let Some(wire) = all_wires.get(idx) else {
                 continue;
             };
+            if wire.is_empty() {
+                continue;
+            }
             let is_queried = queried_wires.contains(&idx);
             let frac = raw_frac.clamp(band_min + 0.02, band_max - 0.02);
 
-            let min_idx = ((wire.len() as f32 * band_min) as usize).max(32);
-            let max_idx =
-                ((wire.len() as f32 * band_max) as usize).min(wire.len().saturating_sub(32));
+            let last_idx = wire.len().saturating_sub(1);
+            let min_idx = ((wire.len() as f32 * band_min) as usize).max(32).min(last_idx);
+            let max_idx = ((wire.len() as f32 * band_max) as usize)
+                .min(wire.len().saturating_sub(32))
+                .max(min_idx)
+                .min(last_idx);
             let center_idx = ((wire.len() as f32 * frac) as usize).clamp(min_idx, max_idx);
-            let search_radius = (58 / badges_per_wire).max(24);
-            let start_idx = center_idx.saturating_sub(search_radius).max(min_idx);
-            let end_idx = (center_idx + search_radius).min(max_idx);
+            let (start_idx, end_idx, cand_step) = if is_queried {
+                (min_idx, max_idx, 3)
+            } else {
+                let search_radius = (58 / badges_per_wire).max(24);
+                (
+                    center_idx.saturating_sub(search_radius).max(min_idx),
+                    (center_idx + search_radius).min(max_idx),
+                    6,
+                )
+            };
 
             let mut best_pt: Option<SamplePoint> = None;
             let mut best_score = f32::NEG_INFINITY;
 
             for (cand_idx, &pt) in
-                wire.iter().enumerate().take(end_idx + 1).skip(start_idx).step_by(6)
+                wire.iter().enumerate().take(end_idx + 1).skip(start_idx).step_by(cand_step)
             {
-                // For optional decoys, clearance is mandatory rather than merely affecting score.
+                // Optional decoy badges require strict foreign-wire clearance.
                 if !is_queried && !decoy_site_is_clear(all_wires, idx, &pt) {
                     continue;
                 }
@@ -1394,7 +1432,10 @@ fn select_wire_badges<R: Rng>(
                         continue;
                     }
                     let is_other_queried = queried_wires.contains(&other_idx);
-                    for other_pt in other_wire.iter().step_by(8) {
+                    for other_pt in other_wire.iter().step_by(3) {
+                        if (pt.x - other_pt.x).abs() >= 35.0 || (pt.y - other_pt.y).abs() >= 35.0 {
+                            continue;
+                        }
                         let d2 = dist_sq(pt.x, pt.y, other_pt.x, other_pt.y);
                         if d2 < min_wire_d2 {
                             min_wire_d2 = d2;
@@ -1413,14 +1454,23 @@ fn select_wire_badges<R: Rng>(
                     }
                 }
 
-                // Enforce a strong penalty if two badges come within 24px (24^2 = 576).
+                // Enforce cliff penalties below 18px foreign-wire clearance (18^2 = 324; halo-cut zone < 14^2 = 196)
+                // and below 24px inter-badge spacing (24^2 = 576) so clear wire segments always beat crossings.
+                let wire_term = if min_wire_d2 < 196.0 {
+                    min_wire_d2 * 16.0 - 8500.0
+                } else if min_wire_d2 < 324.0 {
+                    min_wire_d2 * 8.0 - 5000.0
+                } else {
+                    min_wire_d2.min(900.0) * 1.5
+                };
+
                 let badge_term = if min_badge_d2 < 576.0 {
-                    min_badge_d2 * 4.0 - 3000.0
+                    min_badge_d2 * 8.0 - 7500.0
                 } else {
                     min_badge_d2.min(1600.0) * 1.5
                 };
 
-                let mut score = min_wire_d2.min(900.0) + badge_term;
+                let mut score = wire_term + badge_term;
                 if !is_queried {
                     score += min_queried_d2.min(1225.0) * 1.6;
                 }
@@ -2423,6 +2473,98 @@ mod tests {
                 cut
             });
             assert!(!funnel_cut, "wire {idx} severed inside shared destination port funnel");
+        }
+    }
+
+    #[test]
+    fn sample_alpha_bilinear_preserves_bottom_row_and_right_column_mass() {
+        // 4x4 buffer with ink isolated strictly in bottom row y = 3.
+        let mut bottom_only = [0.0_f32; 16];
+        for slot in bottom_only.iter_mut().skip(12) {
+            *slot = 1.0;
+        }
+        let mut row_mass = 0.0_f32;
+        for dy in -4..=4 {
+            let sy = (dy as f32) + 2.0 - 0.5;
+            if let Some(cov) = sample_alpha_bilinear(&bottom_only, (4, 4), 1.5, sy) {
+                row_mass += cov;
+            }
+        }
+        assert!((row_mass - 1.0).abs() < 1e-5, "bottom row lost coverage mass: {row_mass}");
+
+        // 4x4 buffer with ink isolated strictly in right column x = 3.
+        let mut right_only = [0.0_f32; 16];
+        for slot in right_only.iter_mut().skip(3).step_by(4) {
+            *slot = 1.0;
+        }
+        let mut col_mass = 0.0_f32;
+        for dx in -4..=4 {
+            let sx = (dx as f32) + 2.0 - 0.5;
+            if let Some(cov) = sample_alpha_bilinear(&right_only, (4, 4), sx, 1.5) {
+                col_mass += cov;
+            }
+        }
+        assert!((col_mass - 1.0).abs() < 1e-5, "right column lost coverage mass: {col_mass}");
+
+        // Flat-baseline glyph '2' retains full bottom-bar coverage at sy == (gh - 1) as f32.
+        let mut renderer = GlyphRenderer::new(EMBEDDED_FONT_DATA).unwrap();
+        let (gw, gh) = renderer.rasterize_char('2', 19.5).unwrap();
+        let max_bottom = (0..gw)
+            .filter_map(|x| {
+                sample_alpha_bilinear(&renderer.alpha_buf, (gw, gh), x as f32, (gh - 1) as f32)
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(max_bottom > 0.5, "bottom row of '2' lost coverage ({max_bottom})");
+    }
+
+    #[test]
+    fn queried_wire_badges_avoid_wire_intersections() {
+        // Wire 0 runs straight along y = 80; Wire 1 diverges from y = 105 (25px from Wire 0, clear of
+        // foreign wires) toward y = 130 where Wire 2 crosses right across Wire 1 around x = 250..320.
+        let wire0 = sample_pristine_bezier(CubicBezier {
+            p0: (32.0, 80.0),
+            p1: (160.0, 80.0),
+            p2: (300.0, 80.0),
+            p3: (428.0, 80.0),
+        });
+        let wire1 = sample_pristine_bezier(CubicBezier {
+            p0: (32.0, 106.0),
+            p1: (160.0, 106.0),
+            p2: (300.0, 130.0),
+            p3: (428.0, 135.0),
+        });
+        let wire2 = sample_pristine_bezier(CubicBezier {
+            p0: (32.0, 210.0),
+            p1: (190.0, 185.0),
+            p2: (265.0, 120.0),
+            p3: (428.0, 40.0),
+        });
+        let all_wires = vec![wire0, wire1, wire2];
+        let mut rng = rand::rng();
+
+        for _ in 0..25 {
+            let mut pool = SymbolPool::new(&BASE32_ALPHABET);
+            let (per_wire, _) = select_wire_badges(&all_wires, 3, &[0, 1], 1, &mut pool, &mut rng);
+
+            for &q_idx in &[0usize, 1usize] {
+                let badges = per_wire.get(q_idx).unwrap();
+                assert_eq!(badges.len(), 1);
+                let b = badges.first().unwrap();
+                for (other_idx, other_wire) in all_wires.iter().enumerate() {
+                    if other_idx == q_idx {
+                        continue;
+                    }
+                    let min_d2 = other_wire
+                        .iter()
+                        .map(|pt| dist_sq(b.x as f32, b.y as f32, pt.x, pt.y))
+                        .fold(f32::INFINITY, f32::min);
+                    assert!(
+                        min_d2 >= 18.0 * 18.0,
+                        "queried wire {q_idx} badge placed too close to wire {other_idx}: d={:.2}px",
+                        min_d2.sqrt(),
+                    );
+                }
+            }
         }
     }
 }
