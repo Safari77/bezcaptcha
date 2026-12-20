@@ -92,7 +92,7 @@ The server listens on `http://127.0.0.1:3000`.
 ### 2. Fetch a Challenge (`GET /api/captcha/challenge`)
 Request a challenge (optionally overriding difficulty via `?hardness=easy|medium|hard`):
 ```bash
-curl -s "http://127.0.0.1:3000/api/captcha/challenge?hardness=easy" | jq .
+curl -s "http://127.0.0.1:3000/api/captcha/challenge?hardness=easy" | jaq .
 ```
 Example JSON response:
 ```json
@@ -107,15 +107,15 @@ Example JSON response:
 To save and view the WebP image directly from the command line:
 ```bash
 RESP=$(curl -s "http://127.0.0.1:3000/api/captcha/challenge")
-echo "RESP"∣jq−r′.prompt′TOKEN=(echo "$RESP" | jq -r '.token')
-echo "$RESP" | jq -r '.image_data_url' | sed 's/^data:image/webp;base64,//' | base64 -d > captcha.webp
+TOKEN=$(printf '%s' "${RESP}" | jaq -r '.token') ; printf '%s' "${TOKEN}"
+printf '%s' "${RESP}" | jaq -r '.image_data_url | ltrimstr("data:image/webp;base64,")' | base64 -d > captcha.webp
 ```
 
 ### 3. Verify an Answer (`POST /api/captcha/verify`)
 Submit the `token` and traced `answer` (case-insensitive):
 
 ```bash
-curl -s -X POST "http://127.0.0.1:3000/api/captcha/verify" -H "Content-Type: application/json" -d "{"token": "$TOKEN", "answer": "735B492E"}" | jq .
+jaq -n --arg token "${TOKEN}" --arg answer "735B492E" '{token: $token, answer: $answer}' | curl -s -X POST -H 'Content-Type: application/json' -d @- -- 'http://127.0.0.1:3000/api/captcha/verify' | jaq .
 ```
 
 Example responses:
@@ -132,7 +132,7 @@ Example responses:
 ```json
 {
 "valid": false,
-"reason": "Incorrect answer"
+"reason": "incorrect answer"
 }
 ```
 
