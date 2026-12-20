@@ -5,10 +5,7 @@ use std::{f32::consts::PI, fmt, str::FromStr};
 
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use image::{ExtendedColorType, Rgb, RgbImage, codecs::webp::WebPEncoder};
-use imageproc::{
-    drawing::{draw_antialiased_line_segment_mut, draw_filled_circle_mut},
-    pixelops::interpolate,
-};
+use imageproc::{drawing::draw_antialiased_line_segment_mut, pixelops::interpolate};
 use rand::{Rng, RngExt, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 use skrifa::{
@@ -57,7 +54,7 @@ pub const MEDIUM_BG_MICRO_STROKES: usize = 40;
 pub const HARD_BG_MICRO_STROKES: usize = 70;
 
 // === Configurable tuning constants for underpass swerves & background micro-strokes (decoys) ===
-const MAX_SWERVE_AMP: f32 = 8.0; // Peak dipole scale (actual px shift is ~0.51 * MAX_SWERVE_AMP)
+const MAX_SWERVE_AMP: f32 = 10.0; // Peak dipole scale (actual px shift is ~0.46 * MAX_SWERVE_AMP)
 const BG_MICRO_STROKE_LEN_SCALE: f32 = 1.25; // Scales stroke step lengths (e.g. 0.5..=2.5)
 
 // Base32 (geohash) alphabet: 0-9 and b..z minus a/i/l/o.
@@ -157,7 +154,7 @@ impl Hardness {
     #[must_use]
     pub const fn query_config(self) -> (usize, usize, usize) {
         match self {
-            Self::Easy => (2, 1, 2),
+            Self::Easy => (2, 1, 5),
             Self::Medium => (2, 2, 8),
             Self::Hard => {
                 let (real, decoys, _) = self.params();
@@ -733,8 +730,8 @@ impl<'a> GlyphRenderer<'a> {
         Some((gw, gh))
     }
 
-    // Renders a single glyph with continuous scale jitter, affine shear (+/- 15 deg),
-    // and subtle rotation (+/- 10 deg relative to a damped tangent angle) using inverse-mapped bilinear sampling.
+    // Renders a single glyph with anisotropic aspect scaling, affine shear, subtle rotation,
+    // and smooth nonlinear wave/keystone warping using inverse-mapped bilinear sampling.
     fn draw_distorted_glyph_mut<R: Rng>(
         &mut self,
         img: &mut RgbImage,
@@ -745,8 +742,9 @@ impl<'a> GlyphRenderer<'a> {
             return;
         };
 
-        // Keep scale variation tight and biased slightly upward so small lowercase glyphs stay legible.
-        let scale_jitter = rng.random_range(0.95..1.12);
+        // Keep vertical scale crisp for lowercase glyphs while varying horizontal aspect ratio independently.
+        let scale_jitter = rng.random_range(0.94..1.13);
+        let aspect_x = rng.random_range(0.80_f32..1.22_f32);
         let Some((gw_usize, gh_usize)) = self.rasterize_char(ch, spec.base_px_scale * scale_jitter)
         else {
             return;
@@ -763,21 +761,19 @@ impl<'a> GlyphRenderer<'a> {
             base_ang += PI;
         }
 
-        // Apply mild random rotation (+/- 10 deg) and heavily damped tangent influence.
-        let rot_deg = rng.random_range(-10.0_f32..=10.0_f32);
-        let theta = (base_ang * 0.22).clamp(-0.18, 0.18) + rot_deg.to_radians();
+        // Apply mild random rotation (+/- 12 deg) and heavily damped tangent influence.
+        let rot_deg = rng.random_range(-12.0_f32..=12.0_f32);
+        let theta = (base_ang * 0.24).clamp(-0.20, 0.20) + rot_deg.to_radians();
         let (sin_t, cos_t) = theta.sin_cos();
 
-        // Apply random glyph shearing (+/- 15 deg horizontal affine shear, minimal vertical shear).
-        let shear_x = rng.random_range(-15.0_f32..=15.0_f32).to_radians().tan();
-        let shear_y = rng.random_range(-5.0_f32..=5.0_f32).to_radians().tan();
+        // Apply random glyph shearing (+/- 16 deg horizontal affine shear, +/- 6 deg vertical shear).
+        let shear_x = rng.random_range(-16.0_f32..=16.0_f32).to_radians().tan();
+        let shear_y = rng.random_range(-6.0_f32..=6.0_f32).to_radians().tan();
 
-        // Forward affine matrix M = R(theta) * Shear(shx, shy)
-        // [ m00  m01 ] = [ cos_t  -sin_t ] [ 1      shear_x ]
-        // [ m10  m11 ]   [ sin_t   cos_t ] [ shear_y  1     ]
-        let m00 = cos_t - sin_t * shear_y;
+        // Forward affine matrix M = R(theta) * Shear(shx, shy) * Diag(aspect_x, 1.0)
+        let m00 = (cos_t - sin_t * shear_y) * aspect_x;
         let m01 = cos_t * shear_x - sin_t;
-        let m10 = sin_t + cos_t * shear_y;
+        let m10 = (sin_t + cos_t * shear_y) * aspect_x;
         let m11 = sin_t * shear_x + cos_t;
 
         let det = m00 * m11 - m01 * m10;
@@ -790,21 +786,46 @@ impl<'a> GlyphRenderer<'a> {
         let inv10 = -m10 * inv_det;
         let inv11 = m00 * inv_det;
 
+        // Smooth C-infinity elastic wave + keystone taper parameters (strictly diffeomorphic, |amp * freq| < 0.30).
+        let sign_x = if rng.random_bool(0.5) { 1.0_f32 } else { -1.0_f32 };
+        let sign_y = if rng.random_bool(0.5) { 1.0_f32 } else { -1.0_f32 };
+        let amp_x = sign_x * rng.random_range(0.55_f32..0.98_f32);
+        let amp_y = sign_y * rng.random_range(0.42_f32..0.82_f32);
+        let freq_x = rng.random_range(0.20_f32..0.30_f32);
+        let freq_y = rng.random_range(0.18_f32..0.28_f32);
+        let phase_x = rng.random_range(0.0..(2.0 * PI));
+        let phase_y = rng.random_range(0.0..(2.0 * PI));
+        let keystone_x = rng.random_range(-0.018_f32..0.018_f32);
+        let keystone_y = rng.random_range(-0.014_f32..0.014_f32);
+        let sub_x = rng.random_range(-0.55_f32..0.55_f32);
+        let sub_y = rng.random_range(-0.55_f32..0.55_f32);
+
         let half_w = 0.5 * (gw as f32);
         let half_h = 0.5 * (gh as f32);
-        let pad = (half_w.max(half_h) * 1.65).ceil() as i32 + 2;
+        let pad = ((half_w.max(half_h) * 1.85).ceil() as i32 + 3).min(28);
         let (img_w, img_h) = (img.width() as i32, img.height() as i32);
         let (center_x, center_y) = spec.center;
 
-        // Light glyphs on a dark circle require gamma boost to prevent dark background bleed from thinning strokes.
-        let is_light_fg = spec.fg_color.0[0] > 128;
+        let mut wave_y_lut = [0.0_f32; 64];
+        for (idx, slot) in wave_y_lut.iter_mut().enumerate() {
+            let dx = (idx as i32) - pad;
+            if dx > pad {
+                break;
+            }
+            let rx0 = (dx as f32) + sub_x;
+            *slot = amp_y * (rx0 * freq_x + phase_y).sin();
+        }
+
+        let [fg_r, ..] = spec.fg_color.0;
+        let is_light_fg = fg_r > 128;
 
         for dy in -pad..=pad {
             let py = center_y + dy;
             if py < 0 || py >= img_h {
                 continue;
             }
-            let ry = dy as f32;
+            let ry0 = (dy as f32) + sub_y;
+            let wave_x = amp_x * (ry0 * freq_y + phase_x).sin();
 
             for dx in -pad..=pad {
                 let px = center_x + dx;
@@ -812,8 +833,13 @@ impl<'a> GlyphRenderer<'a> {
                     continue;
                 }
 
-                // Map destination pixel center offset (dx, dy) into texel-center glyph space (sx, sy).
-                let rx = dx as f32;
+                let rx0 = (dx as f32) + sub_x;
+                let cross = rx0 * ry0;
+                let lut_idx = usize::try_from(dx + pad).unwrap_or(0);
+                let wave_y = wave_y_lut.get(lut_idx).copied().unwrap_or(0.0);
+                let rx = rx0 + wave_x + keystone_x * cross;
+                let ry = ry0 + wave_y + keystone_y * cross;
+
                 let sx = inv00 * rx + inv01 * ry + half_w - 0.5;
                 let sy = inv10 * rx + inv11 * ry + half_h - 0.5;
 
@@ -823,7 +849,6 @@ impl<'a> GlyphRenderer<'a> {
                     continue;
                 };
 
-                // Boost coverage curve so thin features (like lowercase 'r') stay bold, especially on dark halos.
                 let coverage = if is_light_fg {
                     (raw_cov.powf(0.62) * 1.25).clamp(0.0, 1.0)
                 } else {
@@ -1233,9 +1258,31 @@ fn wire_elevation_at(wire_waves: &[WireWave], wire_idx: usize, x: f32) -> f32 {
         .map_or_else(|| (x * 0.038 + (wire_idx as f32) * 1.73).sin(), |w| w.elevation_at(x))
 }
 
+#[cfg(test)]
 #[inline]
 fn classify_wire_bridge(
     all_wires: &[Vec<SamplePoint>],
+    port_exemptions: &[PairPortExemption],
+    wire_waves: &[WireWave],
+    wire_idx: usize,
+    pt: SamplePoint,
+    radii: BridgeRadii,
+) -> (bool, bool) {
+    classify_wire_bridge_with_bboxes(
+        all_wires,
+        None,
+        port_exemptions,
+        wire_waves,
+        wire_idx,
+        pt,
+        radii,
+    )
+}
+
+#[inline]
+fn classify_wire_bridge_with_bboxes(
+    all_wires: &[Vec<SamplePoint>],
+    wire_bboxes: Option<&[(f32, f32, f32, f32)]>,
     port_exemptions: &[PairPortExemption],
     wire_waves: &[WireWave],
     wire_idx: usize,
@@ -1249,6 +1296,12 @@ fn classify_wire_bridge(
 
     for (j, other_wire) in all_wires.iter().enumerate() {
         if wire_idx == j {
+            continue;
+        }
+        if let Some(bboxes) = wire_bboxes
+            && let Some(&(min_x, max_x, min_y, max_y)) = bboxes.get(j)
+            && (pt.x < min_x || pt.x > max_x || pt.y < min_y || pt.y > max_y)
+        {
             continue;
         }
         let pair_ij = port_exemptions.get(wire_idx * n + j).copied().unwrap_or_default();
@@ -1450,12 +1503,12 @@ fn apply_underpass_swerves(
 }
 
 // Asymmetric dash-dot-dash cadence (period = 34px) with spatial chirp modulation to defeat
-// fixed-stride Hough/Radon transforms.
+// fixed-stride Hough/Radon transforms and short-horizon gap extrapolation.
 #[inline]
 fn is_dash_on(arc_len: f32, phase_offset: f32) -> bool {
     let warped_s = arc_len + 9.5 * (arc_len * 0.021 + phase_offset * 0.18).sin();
     let pos = (warped_s + phase_offset).rem_euclid(34.0);
-    (pos < 14.0) || (19.0..28.0).contains(&pos)
+    (pos < 14.0) || (18.5..24.0).contains(&pos)
 }
 
 #[inline]
@@ -1751,6 +1804,122 @@ struct PortStyle {
     bg_color: Rgb<u8>,
 }
 
+// Draws an organic elliptical/harmonic-wobbled filled pebble halo using Chebyshev angle polynomials
+// so inverted badges and ports vary continuously in shape and radius without rigid r=10 rings.
+fn draw_organic_halo_mut<R: Rng>(
+    img: &mut RgbImage,
+    center: (i32, i32),
+    base_radius: f32,
+    fill_color: Rgb<u8>,
+    rng: &mut R,
+) {
+    let r0 = base_radius * rng.random_range(0.98_f32..1.14_f32);
+    let inv_sx = 1.0 / rng.random_range(0.92_f32..1.18_f32);
+    let inv_sy = 1.0 / rng.random_range(0.95_f32..1.16_f32);
+    let rot = rng.random_range(0.0..(2.0 * PI));
+    let (sin_r, cos_r) = rot.sin_cos();
+    let a2 = rng.random_range(-0.09_f32..0.09_f32);
+    let b2 = rng.random_range(-0.09_f32..0.09_f32);
+    let a3 = rng.random_range(-0.06_f32..0.06_f32);
+
+    let bound = (r0 * 1.38).ceil() as i32 + 1;
+    let (img_w, img_h) = (img.width() as i32, img.height() as i32);
+    let (cx, cy) = center;
+
+    for dy in -bound..=bound {
+        let py = cy + dy;
+        if py < 0 || py >= img_h {
+            continue;
+        }
+        let fy = dy as f32;
+        for dx in -bound..=bound {
+            let px = cx + dx;
+            if px < 0 || px >= img_w {
+                continue;
+            }
+            let fx = dx as f32;
+            let ex = (fx * cos_r + fy * sin_r) * inv_sx;
+            let ey = (-fx * sin_r + fy * cos_r) * inv_sy;
+            let r = fast_len(ex, ey);
+
+            let r_bound = if r < 1e-4 {
+                r0
+            } else {
+                let ux = ex / r;
+                let uy = ey / r;
+                let ux2 = ux * ux;
+                let uy2 = uy * uy;
+                let cos2 = ux2 - uy2;
+                let sin2 = 2.0 * ux * uy;
+                let sin3 = uy * (3.0 * ux2 - uy2);
+                r0 * (1.0 + a2 * cos2 + b2 * sin2 + a3 * sin3)
+            };
+
+            let cov = (r_bound - r + 0.5).clamp(0.0, 1.0);
+            if cov >= 0.995 {
+                img.put_pixel(px as u32, py as u32, fill_color);
+            } else if cov > 0.02 {
+                let dst = *img.get_pixel(px as u32, py as u32);
+                img.put_pixel(px as u32, py as u32, interpolate(fill_color, dst, cov));
+            }
+        }
+    }
+}
+
+// Frames normal-contrast badges with thin curved lateral bracket arcs perpendicular to the wire
+// so humans spot waypoint badges immediately while connected-component halo filters see multi-part ink.
+fn draw_badge_brackets_mut<R: Rng>(
+    img: &mut RgbImage,
+    center: (i32, i32),
+    tangent_angle: f32,
+    stroke_color: Rgb<u8>,
+    rng: &mut R,
+) {
+    let ring_r = rng.random_range(8.8_f32..9.6_f32);
+    let half_thickness = rng.random_range(0.55_f32..0.78_f32);
+    let half_span_cos = rng.random_range(0.52_f32..0.68_f32).cos();
+    let norm_angle = tangent_angle + PI * 0.5 + rng.random_range(-0.18_f32..0.18_f32);
+    let (ny, nx) = norm_angle.sin_cos();
+
+    let bound = (ring_r + half_thickness + 1.5).ceil() as i32;
+    let (img_w, img_h) = (img.width() as i32, img.height() as i32);
+    let (cx, cy) = center;
+
+    for dy in -bound..=bound {
+        let py = cy + dy;
+        if py < 0 || py >= img_h {
+            continue;
+        }
+        let fy = dy as f32;
+        for dx in -bound..=bound {
+            let px = cx + dx;
+            if px < 0 || px >= img_w {
+                continue;
+            }
+            let fx = dx as f32;
+            let r = fast_len(fx, fy);
+            if r < 5.0 {
+                continue;
+            }
+            let radial_dist = (r - ring_r).abs();
+            if radial_dist > half_thickness + 0.6 {
+                continue;
+            }
+            let align = ((fx * nx + fy * ny) / r).abs();
+            if align < half_span_cos {
+                continue;
+            }
+            let ang_fade = ((align - half_span_cos) * 14.0).clamp(0.0, 1.0);
+            let rad_cov = (half_thickness + 0.5 - radial_dist).clamp(0.0, 1.0);
+            let cov = rad_cov * ang_fade * 0.90;
+            if cov > 0.03 {
+                let dst = *img.get_pixel(px as u32, py as u32);
+                img.put_pixel(px as u32, py as u32, interpolate(stroke_color, dst, cov));
+            }
+        }
+    }
+}
+
 fn draw_port_labels<R: Rng>(
     img: &mut RgbImage,
     renderer: &mut GlyphRenderer<'_>,
@@ -1763,7 +1932,7 @@ fn draw_port_labels<R: Rng>(
         let cx = (px + 5.0).round() as i32;
         let cy = py.round() as i32;
         let fg_color = if rng.random_bool(0.45) {
-            draw_filled_circle_mut(img, (cx, cy), 10, style.stroke_color);
+            draw_organic_halo_mut(img, (cx, cy), 10.6, style.stroke_color, rng);
             style.bg_color
         } else {
             style.stroke_color
@@ -1884,8 +2053,11 @@ pub fn generate_path_captcha_impl(
     const MAX_COARSE_ATTEMPTS: usize = 24;
     const CANVAS: CanvasBounds = CanvasBounds { width: WIDTH, height: HEIGHT, padding: PADDING };
 
-    let (real_wires, decoy_wires, total_right_ports) = hardness.params();
+    let (real_wires, decoy_wires, base_right_ports) = hardness.params();
     let dead_end_wires = hardness.dead_end_wires();
+    let right_dead_end_wires: usize = if matches!(hardness, Hardness::Easy) { 2 } else { 1 };
+    let extra_decoy_right_ports = usize::from(matches!(hardness, Hardness::Easy));
+    let total_right_ports = (base_right_ports + extra_decoy_right_ports).min(8);
     let (queried_count, badges_per_wire, extra_decoy_badges) = hardness.query_config();
     let mut bg_micro_stroke_count = hardness.bg_micro_strokes();
 
@@ -1894,16 +2066,16 @@ pub fn generate_path_captcha_impl(
     let decoy_left_ports = decoy_wires.max(1).min(LEFT_PORT_LABELS.len() - real_wires);
     let total_left_ports = (real_wires + decoy_left_ports).min(LEFT_PORT_LABELS.len());
     let full_span_wires = real_wires + decoy_wires;
-    let total_wires = full_span_wires + dead_end_wires;
+    let total_wires = full_span_wires + dead_end_wires + right_dead_end_wires;
 
     const UNDERPASS_CUT_RADIUS: f32 = 6.5;
     const UNDERPASS_CUT_RADIUS_SQ: f32 = UNDERPASS_CUT_RADIUS * UNDERPASS_CUT_RADIUS;
     const OVERPASS_SOLID_RADIUS: f32 = 9.0;
 
     // Empty halo radius around each number and solid-wire entry/exit lock.
-    const BADGE_HALO_RADIUS: f32 = 10.5;
+    const BADGE_HALO_RADIUS: f32 = 11.4;
     const BADGE_HALO_RADIUS_SQ: f32 = BADGE_HALO_RADIUS * BADGE_HALO_RADIUS;
-    const BADGE_SOLID_LOCK_RADIUS_SQ: f32 = 16.0 * 16.0;
+    const BADGE_SOLID_LOCK_RADIUS_SQ: f32 = 16.8 * 16.8;
 
     let bg_color = Rgb([248, 249, 250]);
     let stroke_color = Rgb([35, 35, 40]);
@@ -2030,12 +2202,8 @@ pub fn generate_path_captcha_impl(
     }
 
     // 3. Sample unconnected "dead-end" wires originating from valid or decoy left ports that terminate mid-canvas.
-    for dead_idx in 0..dead_end_wires {
-        let port_idx = if dead_idx == 0 && total_left_ports > full_span_wires {
-            total_left_ports - 1
-        } else {
-            rng.random_range(0..real_wires)
-        };
+    for _dead_idx in 0..dead_end_wires {
+        let port_idx = rng.random_range(0..total_left_ports.max(1));
         let &(lx, ly) = left_port_coords.get(port_idx).unwrap_or(&(14.0, HEIGHT as f32 * 0.5));
         let p0 = (lx + 18.0, ly);
         let ports = WirePorts { origin: port_idx, dest: None };
@@ -2088,6 +2256,67 @@ pub fn generate_path_captcha_impl(
         wire_modulations.push(StrokeModulation::random(&mut rng));
     }
 
+    // 4. Sample right-anchored dead-end branches converging into decoy or destination right ports
+    // so right ports do not expose degree-1 backward traces or 1-to-1 port bijections.
+    for r_dead_idx in 0..right_dead_end_wires {
+        let dest_idx = if r_dead_idx == 0 && extra_decoy_right_ports > 0 {
+            dest_indices.get(full_span_wires).copied().unwrap_or(0)
+        } else {
+            rng.random_range(0..right_port_count.max(1))
+        };
+        let &(rx, ry) =
+            right_port_coords.get(dest_idx).unwrap_or(&(WIDTH as f32 - 24.0, HEIGHT as f32 * 0.5));
+        let p3 = (rx - 8.0, ry);
+        let ports = WirePorts { origin: total_left_ports + 16 + r_dead_idx, dest: Some(dest_idx) };
+
+        let mut best_curve = CubicBezier { p0: p3, p1: p3, p2: p3, p3 };
+        let mut best_coarse = [CoarsePoint::default(); COARSE_STEPS + 1];
+        let mut best_ok = false;
+        let mut best_penalty = f32::INFINITY;
+
+        for _ in 0..MAX_COARSE_ATTEMPTS {
+            let start_x = WIDTH as f32 * rng.random_range(0.24..0.58);
+            let start_y = rng.random_range((PADDING + 12.0)..(HEIGHT as f32 - PADDING - 12.0));
+            let p0 = (start_x, start_y);
+            let span_x = (p3.0 - p0.0).max(60.0);
+
+            let p1 = (
+                p0.0 + span_x * rng.random_range(0.18..0.38),
+                PADDING + rng.random_range(0.0..(HEIGHT as f32 - 2.0 * PADDING)),
+            );
+            let p2 = (
+                p0.0 + span_x * rng.random_range(0.55..0.74),
+                PADDING + rng.random_range(0.0..(HEIGHT as f32 - 2.0 * PADDING)),
+            );
+
+            let curve = CubicBezier { p0, p1, p2, p3 };
+            let coarse = curve.eval_coarse();
+            let (ok, penalty) = check_coarse_clarity(&coarse, &accepted_coarse, ports, &wire_ports);
+
+            let is_better = match (best_ok, ok) {
+                (false, true) => true,
+                (true, false) => false,
+                _ => penalty < best_penalty,
+            };
+            if is_better {
+                best_ok = ok;
+                best_penalty = penalty;
+                best_curve = curve;
+                best_coarse = coarse;
+            }
+            if ok && penalty < 25.0 {
+                break;
+            }
+        }
+
+        accepted_coarse.push(best_coarse);
+        clear_beziers.push(best_curve);
+        wire_ports.push(ports);
+        all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
+        dash_phases.push(rng.random_range(0.0..34.0));
+        wire_modulations.push(StrokeModulation::random(&mut rng));
+    }
+
     let wire_waves = sample_wire_waves(all_wires.len(), &mut rng);
     apply_underpass_swerves(&mut all_wires, &wire_ports, &wire_waves, UNDERPASS_CUT_RADIUS);
 
@@ -2100,7 +2329,7 @@ pub fn generate_path_captcha_impl(
         &mut waypoint_pool,
         &mut rng,
     );
-    let decoy_arc_badges = select_decoy_arc_badges(
+    let mut decoy_arc_badges = select_decoy_arc_badges(
         &all_wires,
         &mut all_badges,
         extra_decoy_badges,
@@ -2108,6 +2337,34 @@ pub fn generate_path_captcha_impl(
         &mut waypoint_pool,
         &mut rng,
     );
+
+    // Allow distant decoy-arc badges (>= 95 px away) to reuse right-port symbols so global
+    // canvas-wide 1-to-1 symbol elimination and right-port exclusion heuristics cannot prune badges.
+    let decoy_start = all_badges.len().saturating_sub(decoy_arc_badges.len());
+    let r_len = right_labels.len();
+    if r_len > 0 {
+        for (offset, decoy_b) in decoy_arc_badges.iter_mut().enumerate() {
+            if offset % 2 == 0 {
+                for step in 0..r_len {
+                    let r_idx = (offset / 2 + step) % r_len;
+                    let Some(&r_sym) = right_labels.get(r_idx) else {
+                        continue;
+                    };
+                    let &(rx, ry) = right_port_coords.get(r_idx).unwrap_or(&(WIDTH as f32, 0.0));
+                    let far_from_port =
+                        dist_sq(decoy_b.x as f32, decoy_b.y as f32, rx, ry) >= 9025.0;
+                    let not_yet_reused = !all_badges.iter().any(|b| b.digit == r_sym);
+                    if far_from_port && not_yet_reused {
+                        decoy_b.digit = r_sym;
+                        if let Some(slot) = all_badges.get_mut(decoy_start + offset) {
+                            slot.digit = r_sym;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     // Build the correct answer and dynamic prompt matching the active configuration.
     let mut correct_answer = String::with_capacity(queried_count * (badges_per_wire + 1));
@@ -2192,8 +2449,8 @@ pub fn generate_path_captcha_impl(
         let by = decoy_badge.y as f32;
         let theta0 = decoy_badge.ty.atan2(decoy_badge.tx);
         let curvature = rng.random_range(-0.025_f32..0.025_f32);
-        let neg_len: i32 = rng.random_range(18..=27);
-        let pos_len: i32 = rng.random_range(18..=27);
+        let neg_len: i32 = rng.random_range(26..=42);
+        let pos_len: i32 = rng.random_range(26..=42);
         let arc_dash_phase = rng.random_range(0.0..34.0);
         let modulation = StrokeModulation::random(&mut rng);
 
@@ -2353,6 +2610,28 @@ pub fn generate_path_captcha_impl(
     // 3. Render intertwined wires with over/under bridge cuts, empty number halos, and dynamic stroke weights.
     let port_exemptions =
         compute_shared_port_exemptions(&all_wires, &wire_ports, PORT_FORK_CLEAR_RADIUS);
+    let bridge_bboxes: Vec<(f32, f32, f32, f32)> = all_wires
+        .iter()
+        .map(|w| {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for p in w {
+                min_x = min_x.min(p.x);
+                max_x = max_x.max(p.x);
+                min_y = min_y.min(p.y);
+                max_y = max_y.max(p.y);
+            }
+            (
+                min_x - OVERPASS_SOLID_RADIUS,
+                max_x + OVERPASS_SOLID_RADIUS,
+                min_y - OVERPASS_SOLID_RADIUS,
+                max_y + OVERPASS_SOLID_RADIUS,
+            )
+        })
+        .collect();
+
     for (i, ((wire, &dash_phase), modulation)) in
         all_wires.iter().zip(dash_phases.iter()).zip(wire_modulations.iter()).enumerate()
     {
@@ -2378,8 +2657,9 @@ pub fn generate_path_captcha_impl(
                 continue;
             }
 
-            let (is_underpass_cut, bridge_overpass_lock) = classify_wire_bridge(
+            let (is_underpass_cut, bridge_overpass_lock) = classify_wire_bridge_with_bboxes(
                 &all_wires,
+                Some(&bridge_bboxes),
                 &port_exemptions,
                 &wire_waves,
                 i,
@@ -2420,14 +2700,23 @@ pub fn generate_path_captcha_impl(
     let badge_px_scale = 19.5_f32;
 
     // Render mid-wire and decoy numbers with randomized contrast polarity (inverted vs normal),
-    // affine shear (+/- 15 deg), and gentle rotation (+/- 10 deg).
+    // organic halos, lateral bracket arcs, and diffeomorphic glyph warps.
     for badge in &all_badges {
         let inverted_contrast = rng.random_bool(0.5);
+        let tangent_angle = badge.ty.atan2(badge.tx);
         let (halo_fill, glyph_fg) =
             if inverted_contrast { (stroke_color, bg_color) } else { (bg_color, stroke_color) };
-        draw_filled_circle_mut(&mut img, (badge.x, badge.y), 10, halo_fill);
+        draw_organic_halo_mut(&mut img, (badge.x, badge.y), 10.6, halo_fill, &mut rng);
+        if !inverted_contrast {
+            draw_badge_brackets_mut(
+                &mut img,
+                (badge.x, badge.y),
+                tangent_angle,
+                stroke_color,
+                &mut rng,
+            );
+        }
 
-        let tangent_angle = badge.ty.atan2(badge.tx);
         glyph_renderer.draw_distorted_glyph_mut(
             &mut img,
             GlyphSpec {
@@ -2978,5 +3267,67 @@ mod tests {
             (15..=30).contains(&pos_on_count),
             "outer positive decoy arm failed to vary with phase: {pos_on_count}/34",
         );
+    }
+
+    #[test]
+    fn organic_halo_and_brackets_keep_glyph_interior_clear() {
+        let bg = Rgb([248, 249, 250]);
+        let ink = Rgb([35, 35, 40]);
+        let mut rng = rand::rng();
+
+        for _ in 0..40 {
+            let mut img = RgbImage::from_pixel(40, 40, bg);
+            draw_organic_halo_mut(&mut img, (20, 20), 10.6, ink, &mut rng);
+            // Every pixel inside the inner glyph core (r <= 7.5 px) stays solid dark fill.
+            for dy in -7_i32..=7 {
+                for dx in -7_i32..=7 {
+                    if dx * dx + dy * dy <= 56 {
+                        assert_eq!(
+                            *img.get_pixel((20 + dx) as u32, (20 + dy) as u32),
+                            ink,
+                            "organic halo clipped inner glyph core at ({dx}, {dy})",
+                        );
+                    }
+                }
+            }
+
+            let mut bracket_img = RgbImage::from_pixel(40, 40, bg);
+            draw_badge_brackets_mut(&mut bracket_img, (20, 20), 0.25, ink, &mut rng);
+            // Lateral brackets must leave the inner r <= 7.2 px glyph region untouched and draw outer caps.
+            let mut bracket_ink_pixels = 0usize;
+            for y in 0..40_u32 {
+                for x in 0..40_u32 {
+                    let dx = (x as i32) - 20;
+                    let dy = (y as i32) - 20;
+                    let px = *bracket_img.get_pixel(x, y);
+                    if dx * dx + dy * dy <= 51 {
+                        assert_eq!(
+                            px, bg,
+                            "badge bracket intruded into glyph area at ({dx}, {dy})"
+                        );
+                    } else if px != bg {
+                        bracket_ink_pixels += 1;
+                    }
+                }
+            }
+            assert!(bracket_ink_pixels >= 12, "badge brackets failed to render visible arcs");
+        }
+    }
+
+    #[test]
+    fn correct_answer_retains_unique_symbols_across_challenges() {
+        for level in [Hardness::Easy, Hardness::Medium, Hardness::Hard] {
+            for _ in 0..12 {
+                let challenge = generate_path_captcha(level).unwrap();
+                let chars: Vec<char> = challenge.correct_answer.chars().collect();
+                for (idx, &ch) in chars.iter().enumerate() {
+                    assert!(
+                        !chars.iter().skip(idx + 1).any(|&other| other == ch),
+                        "duplicate character in correct_answer {:?} for {level}",
+                        challenge.correct_answer,
+                    );
+                }
+            }
+        }
     }
 }
