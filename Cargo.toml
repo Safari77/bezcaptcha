@@ -9,6 +9,8 @@ keywords = ["captcha", "bezier", "axum", "shake256", "security"]
 repository = "https://github.com/Safari77/bezcaptcha"
 include = [
     "src/**/*",
+    "benches/captcha_benchmark.rs",
+    "assets/minimal.ttf",
     "Cargo.toml",
     "README.md",
 ]
