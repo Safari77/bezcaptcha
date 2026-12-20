@@ -77,6 +77,7 @@ const EMBEDDED_FONT_DATA: &[u8] =
 
 const _: () = assert!(HARD_LEFT_PORTS >= 3 && HARD_LEFT_PORTS <= 6);
 const _: () = assert!(HARD_RIGHT_PORTS >= 4 && HARD_RIGHT_PORTS <= 8);
+const _: () = assert!(HARD_LEFT_PORTS <= HARD_RIGHT_PORTS);
 const _: () = assert!(HARD_BADGES_PER_WIRE >= 1 && HARD_BADGES_PER_WIRE <= 3);
 const _: () = assert!(HARD_QUERIED_WIRES >= 2 && HARD_QUERIED_WIRES <= 3);
 const _: () = assert!(HARD_QUERIED_WIRES <= HARD_LEFT_PORTS);
@@ -926,48 +927,67 @@ fn random_port_coords<R: Rng>(layout: PortLayout, rng: &mut R) -> Vec<(f32, f32)
     coords
 }
 
+#[derive(Clone, Copy)]
+struct WirePorts {
+    origin: usize,
+    dest: Option<usize>,
+}
+
 // Ultra-fast O(1)-allocation clarity check on coarse Bézier curves BEFORE expensive 2000-step sampling.
 // Returns (is_acceptable, penalty_score).
 // Rejects curves that:
 // 1. Cross or graze another wire (< 7.5px) at a shallow angle (|cos(theta)| > 0.86, ~30 deg)
-// 2. Overlap or run nearly parallel within 10.5px of another wire for >= 3 coarse steps (~28px)
+// 2. Overlap or run nearly parallel within 10.5px of another wire for >= 3 coarse steps
 fn check_coarse_clarity(
     cand: &[CoarsePoint; COARSE_STEPS + 1],
     existing: &[[CoarsePoint; COARSE_STEPS + 1]],
-    shared_origin_wire: Option<usize>,
-    shared_dest_wire: Option<usize>,
+    cand_ports: WirePorts,
+    existing_ports: &[WirePorts],
 ) -> (bool, f32) {
     const CROSS_DIST_SQ: f32 = 7.5 * 7.5;
     const OVERLAP_DIST_SQ: f32 = 10.5 * 10.5;
     const MAX_SHALLOW_COS: f32 = 0.86; // ~30.6 degrees minimum crossing angle
+    const SHARED_PORT_RADIUS_SQ: f32 = 34.0 * 34.0;
+
+    let (Some(&origin_pt), Some(&dest_pt)) = (cand.first(), cand.last()) else {
+        return (true, 0.0);
+    };
 
     let mut penalty = 0.0_f32;
     let mut hard_reject = false;
 
-    for (w_idx, other) in existing.iter().enumerate() {
-        let min_step = if shared_origin_wire == Some(w_idx) {
-            5 // Ignore divergence right at a shared origin port
-        } else {
-            1
-        };
-        let max_step = if shared_dest_wire == Some(w_idx) {
-            COARSE_STEPS - 4 // Ignore convergence right at a shared destination port
-        } else {
-            COARSE_STEPS
-        };
+    for (other, other_ports) in existing.iter().zip(existing_ports.iter()) {
+        let shares_origin = cand_ports.origin == other_ports.origin;
+        let shares_dest = cand_ports.dest.is_some() && cand_ports.dest == other_ports.dest;
 
         let mut overlap_run = 0usize;
 
-        for (ci, &cpt) in cand.iter().enumerate().take(max_step + 1).skip(min_step) {
-            // Since x increases almost monotonically with step t, check a local window of `oi`.
-            let oi_start = ci.saturating_sub(14).max(min_step);
-            let oi_end = (ci + 14).min(max_step);
+        for &cpt in cand.iter().skip(1) {
+            if shares_origin
+                && dist_sq(cpt.x, cpt.y, origin_pt.x, origin_pt.y) < SHARED_PORT_RADIUS_SQ
+            {
+                continue;
+            }
+            if shares_dest && dist_sq(cpt.x, cpt.y, dest_pt.x, dest_pt.y) < SHARED_PORT_RADIUS_SQ {
+                continue;
+            }
 
             let mut step_close = false;
-            for &opt in other.iter().take(oi_end + 1).skip(oi_start) {
+            for &opt in other.iter().skip(1) {
                 if (cpt.x - opt.x).abs() > 11.0 || (cpt.y - opt.y).abs() > 11.0 {
                     continue;
                 }
+                if shares_origin
+                    && dist_sq(opt.x, opt.y, origin_pt.x, origin_pt.y) < SHARED_PORT_RADIUS_SQ
+                {
+                    continue;
+                }
+                if shares_dest
+                    && dist_sq(opt.x, opt.y, dest_pt.x, dest_pt.y) < SHARED_PORT_RADIUS_SQ
+                {
+                    continue;
+                }
+
                 let d2 = dist_sq(cpt.x, cpt.y, opt.x, opt.y);
                 if d2 < OVERLAP_DIST_SQ {
                     step_close = true;
@@ -975,7 +995,9 @@ fn check_coarse_clarity(
                     if d2 < CROSS_DIST_SQ {
                         if cos_ang > MAX_SHALLOW_COS {
                             hard_reject = true;
-                            penalty += 400.0 * (cos_ang - MAX_SHALLOW_COS + 0.05);
+                            penalty += 25.0 * MAX_SHALLOW_COS
+                                + 200.0
+                                + 400.0 * (cos_ang - MAX_SHALLOW_COS);
                         } else if cos_ang > 0.72 {
                             penalty += 25.0 * cos_ang;
                         }
@@ -1004,16 +1026,17 @@ fn check_coarse_clarity(
 fn sample_best_full_span_wire<R: Rng>(
     p0: (f32, f32),
     p3: (f32, f32),
+    cand_ports: WirePorts,
     bounds: CanvasBounds,
     accepted_coarse: &[[CoarsePoint; COARSE_STEPS + 1]],
-    shared_origin: Option<usize>,
-    shared_dest: Option<usize>,
+    existing_ports: &[WirePorts],
     rng: &mut R,
 ) -> (CubicBezier, [CoarsePoint; COARSE_STEPS + 1]) {
     const MAX_COARSE_ATTEMPTS: usize = 24;
 
     let mut best_curve = CubicBezier { p0, p1: p0, p2: p3, p3 };
     let mut best_coarse = [CoarsePoint::default(); COARSE_STEPS + 1];
+    let mut best_ok = false;
     let mut best_penalty = f32::INFINITY;
     let y_span = bounds.height as f32 - 2.0 * bounds.padding;
 
@@ -1030,9 +1053,15 @@ fn sample_best_full_span_wire<R: Rng>(
         let curve = CubicBezier { p0, p1, p2, p3 };
         let coarse = curve.eval_coarse();
         let (ok, penalty) =
-            check_coarse_clarity(&coarse, accepted_coarse, shared_origin, shared_dest);
+            check_coarse_clarity(&coarse, accepted_coarse, cand_ports, existing_ports);
 
-        if penalty < best_penalty {
+        let is_better = match (best_ok, ok) {
+            (false, true) => true,
+            (true, false) => false,
+            _ => penalty < best_penalty,
+        };
+        if is_better {
+            best_ok = ok;
             best_penalty = penalty;
             best_curve = curve;
             best_coarse = coarse;
@@ -1073,12 +1102,6 @@ fn recompute_arc_lengths(samples: &mut [SamplePoint]) {
         first.nx = second.nx;
         first.ny = second.ny;
     }
-}
-
-#[derive(Clone, Copy)]
-struct WirePorts {
-    origin: usize,
-    dest: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -1836,13 +1859,21 @@ pub fn generate_path_captcha_impl(
         let &(rx, ry) = right_port_coords.get(dest_idx).unwrap_or(&(WIDTH as f32 - 24.0, ly));
         let p0 = (lx + 18.0, ly);
         let p3 = (rx - 8.0, ry);
+        let ports = WirePorts { origin: port_idx, dest: Some(dest_idx) };
 
-        let (best_curve, best_coarse) =
-            sample_best_full_span_wire(p0, p3, CANVAS, &accepted_coarse, None, None, &mut rng);
+        let (best_curve, best_coarse) = sample_best_full_span_wire(
+            p0,
+            p3,
+            ports,
+            CANVAS,
+            &accepted_coarse,
+            &wire_ports,
+            &mut rng,
+        );
 
         accepted_coarse.push(best_coarse);
         clear_beziers.push(best_curve);
-        wire_ports.push(WirePorts { origin: port_idx, dest: Some(dest_idx) });
+        wire_ports.push(ports);
         all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
         dash_phases.push(rng.random_range(0.0..34.0));
         wire_modulations.push(StrokeModulation::random(&mut rng));
@@ -1850,8 +1881,8 @@ pub fn generate_path_captcha_impl(
 
     // 2. Sample full-span decoy wires originating from decoy left ports (real_wires+1..=total_left_ports)
     // and traveling all the way across the canvas into right ports.
-    for (decoy_slot, (i, &dest_idx)) in
-        dest_indices.iter().enumerate().take(full_span_wires).skip(real_wires).enumerate()
+    for (decoy_slot, &dest_idx) in
+        dest_indices.iter().take(full_span_wires).skip(real_wires).enumerate()
     {
         let port_idx = real_wires + (decoy_slot % decoy_left_ports.max(1));
         let &(lx, ly) = left_port_coords.get(port_idx).unwrap_or(&(14.0, HEIGHT as f32 * 0.5));
@@ -1859,24 +1890,21 @@ pub fn generate_path_captcha_impl(
             right_port_coords.get(dest_idx).unwrap_or(&(WIDTH as f32 - 24.0, HEIGHT as f32 * 0.5));
         let p0 = (lx + 18.0, ly);
         let p3 = (rx - 8.0, ry);
-
-        let shared_origin = wire_ports.iter().position(|p| p.origin == port_idx);
-        let shared_dest =
-            dest_indices.get(..i).and_then(|slice| slice.iter().position(|&d| d == dest_idx));
+        let ports = WirePorts { origin: port_idx, dest: Some(dest_idx) };
 
         let (best_curve, best_coarse) = sample_best_full_span_wire(
             p0,
             p3,
+            ports,
             CANVAS,
             &accepted_coarse,
-            shared_origin,
-            shared_dest,
+            &wire_ports,
             &mut rng,
         );
 
         accepted_coarse.push(best_coarse);
         clear_beziers.push(best_curve);
-        wire_ports.push(WirePorts { origin: port_idx, dest: Some(dest_idx) });
+        wire_ports.push(ports);
         all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
         dash_phases.push(rng.random_range(0.0..34.0));
         wire_modulations.push(StrokeModulation::random(&mut rng));
@@ -1891,10 +1919,11 @@ pub fn generate_path_captcha_impl(
         };
         let &(lx, ly) = left_port_coords.get(port_idx).unwrap_or(&(14.0, HEIGHT as f32 * 0.5));
         let p0 = (lx + 18.0, ly);
-        let shared_origin = wire_ports.iter().position(|p| p.origin == port_idx);
+        let ports = WirePorts { origin: port_idx, dest: None };
 
         let mut best_curve = CubicBezier { p0, p1: p0, p2: p0, p3: p0 };
         let mut best_coarse = [CoarsePoint::default(); COARSE_STEPS + 1];
+        let mut best_ok = false;
         let mut best_penalty = f32::INFINITY;
 
         for _ in 0..MAX_COARSE_ATTEMPTS {
@@ -1914,10 +1943,15 @@ pub fn generate_path_captcha_impl(
 
             let curve = CubicBezier { p0, p1, p2, p3 };
             let coarse = curve.eval_coarse();
-            let (ok, penalty) =
-                check_coarse_clarity(&coarse, &accepted_coarse, shared_origin, None);
+            let (ok, penalty) = check_coarse_clarity(&coarse, &accepted_coarse, ports, &wire_ports);
 
-            if penalty < best_penalty {
+            let is_better = match (best_ok, ok) {
+                (false, true) => true,
+                (true, false) => false,
+                _ => penalty < best_penalty,
+            };
+            if is_better {
+                best_ok = ok;
                 best_penalty = penalty;
                 best_curve = curve;
                 best_coarse = coarse;
@@ -1929,7 +1963,7 @@ pub fn generate_path_captcha_impl(
 
         accepted_coarse.push(best_coarse);
         clear_beziers.push(best_curve);
-        wire_ports.push(WirePorts { origin: port_idx, dest: None });
+        wire_ports.push(ports);
         all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
         dash_phases.push(rng.random_range(0.0..34.0));
         wire_modulations.push(StrokeModulation::random(&mut rng));
@@ -2566,5 +2600,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn check_coarse_clarity_penalty_is_monotonic_across_shallow_threshold() {
+        let existing_curve = CubicBezier {
+            p0: (32.0, 135.0),
+            p1: (160.0, 135.0),
+            p2: (300.0, 135.0),
+            p3: (428.0, 135.0),
+        }
+        .eval_coarse();
+        let existing = [existing_curve];
+        let existing_ports = [WirePorts { origin: 0, dest: Some(0) }];
+        let cand_ports = WirePorts { origin: 1, dest: Some(1) };
+
+        let make_crossing = |cos_target: f32| -> [CoarsePoint; COARSE_STEPS + 1] {
+            let sin_t = (1.0 - cos_target * cos_target).max(0.0).sqrt();
+            let mut arr = [CoarsePoint::default(); COARSE_STEPS + 1];
+            for (idx, slot) in arr.iter_mut().enumerate() {
+                let offset = (idx as f32 - 24.0) * 25.0;
+                *slot = CoarsePoint {
+                    x: 230.0 + offset * cos_target,
+                    y: 135.0 + offset * sin_t,
+                    tx: cos_target,
+                    ty: sin_t,
+                };
+            }
+            arr
+        };
+
+        let cosines = [0.50_f32, 0.75, 0.859, 0.861, 0.92, 0.99];
+        let mut prev_penalty = -1.0_f32;
+        for &c in &cosines {
+            let cand = make_crossing(c);
+            let (ok, penalty) = check_coarse_clarity(&cand, &existing, cand_ports, &existing_ports);
+            if c <= 0.86 {
+                assert!(ok, "expected ok for cos={c}, got rejected (penalty={penalty})");
+            } else {
+                assert!(!ok, "expected hard_reject for cos={c}, got ok (penalty={penalty})");
+            }
+            assert!(
+                penalty >= prev_penalty,
+                "penalty dropped across cos={c}: {penalty} < {prev_penalty}",
+            );
+            prev_penalty = penalty;
+        }
+    }
+
+    #[test]
+    fn check_coarse_clarity_catches_dead_end_splices_and_exempts_three_way_ports() {
+        // 1. Short dead-end wire (ending at x = 193) splicing tangentially onto a full-span wire at y = 120.
+        let full_span = CubicBezier {
+            p0: (32.0, 120.0),
+            p1: (160.0, 120.0),
+            p2: (300.0, 120.0),
+            p3: (428.0, 120.0),
+        }
+        .eval_coarse();
+        let splicing_dead_end = CubicBezier {
+            p0: (32.0, 175.0),
+            p1: (90.0, 130.0),
+            p2: (145.0, 120.0),
+            p3: (193.0, 120.0),
+        }
+        .eval_coarse();
+        let (ok_splice, _) = check_coarse_clarity(
+            &splicing_dead_end,
+            &[full_span],
+            WirePorts { origin: 2, dest: None },
+            &[WirePorts { origin: 0, dest: Some(0) }],
+        );
+        assert!(!ok_splice, "tangential dead-end splice onto full-span wire must be rejected");
+
+        // 2. Three wires diverging cleanly from the same shared origin port (32, 135).
+        let p0 = (32.0, 135.0);
+        let shared_full =
+            CubicBezier { p0, p1: (140.0, 40.0), p2: (290.0, 40.0), p3: (428.0, 50.0) }
+                .eval_coarse();
+        let shared_dead1 =
+            CubicBezier { p0, p1: (110.0, 135.0), p2: (180.0, 135.0), p3: (240.0, 135.0) }
+                .eval_coarse();
+        let shared_dead2 =
+            CubicBezier { p0, p1: (110.0, 230.0), p2: (180.0, 230.0), p3: (250.0, 230.0) }
+                .eval_coarse();
+        let (ok_three_way, penalty_three_way) = check_coarse_clarity(
+            &shared_dead2,
+            &[shared_full, shared_dead1],
+            WirePorts { origin: 1, dest: None },
+            &[WirePorts { origin: 1, dest: Some(0) }, WirePorts { origin: 1, dest: None }],
+        );
+        assert!(
+            ok_three_way && penalty_three_way == 0.0,
+            "clean 3-way shared origin fork penalized: ok={ok_three_way}, penalty={penalty_three_way}",
+        );
     }
 }
