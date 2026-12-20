@@ -1050,13 +1050,161 @@ fn recompute_arc_lengths(samples: &mut [SamplePoint]) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WirePorts {
+    origin: usize,
+    dest: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct PairPortExemption {
+    // Maximum arc_len along wire `i` inside a shared origin fork with wire `j` (-1.0 when distinct).
+    origin_max_s: f32,
+    // Minimum arc_len along wire `i` inside a shared destination funnel with wire `j` (INFINITY when distinct).
+    dest_min_s: f32,
+}
+
+impl Default for PairPortExemption {
+    fn default() -> Self {
+        Self { origin_max_s: -1.0, dest_min_s: f32::INFINITY }
+    }
+}
+
+impl PairPortExemption {
+    #[inline]
+    fn contains(self, arc_len: f32) -> bool {
+        arc_len <= self.origin_max_s || arc_len >= self.dest_min_s
+    }
+}
+
+const PORT_FORK_CLEAR_RADIUS: f32 = 10.5;
+
+// Measures the initial divergence and terminal convergence arc-length spans for wire pairs sharing
+// an origin or destination port so shared-port forks stay uncut and unswerved.
+fn compute_shared_port_exemptions(
+    all_wires: &[Vec<SamplePoint>],
+    wire_ports: &[WirePorts],
+    clear_radius: f32,
+) -> Vec<PairPortExemption> {
+    let n = all_wires.len();
+    let clear_radius_sq = clear_radius * clear_radius;
+    let mut table = vec![PairPortExemption::default(); n * n];
+
+    for (i, (wire_i, ports_i)) in all_wires.iter().zip(wire_ports.iter()).enumerate() {
+        for (j, (wire_j, ports_j)) in all_wires.iter().zip(wire_ports.iter()).enumerate() {
+            if i == j {
+                continue;
+            }
+
+            let mut entry = PairPortExemption::default();
+
+            if ports_i.origin == ports_j.origin {
+                for pt in wire_i {
+                    let near_other = wire_j.iter().any(|other_pt| {
+                        (pt.x - other_pt.x).abs() < clear_radius
+                            && (pt.y - other_pt.y).abs() < clear_radius
+                            && dist_sq(pt.x, pt.y, other_pt.x, other_pt.y) < clear_radius_sq
+                    });
+                    if near_other {
+                        entry.origin_max_s = pt.arc_len;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            if ports_i.dest.is_some() && ports_i.dest == ports_j.dest {
+                for pt in wire_i.iter().rev() {
+                    let near_other = wire_j.iter().rev().any(|other_pt| {
+                        (pt.x - other_pt.x).abs() < clear_radius
+                            && (pt.y - other_pt.y).abs() < clear_radius
+                            && dist_sq(pt.x, pt.y, other_pt.x, other_pt.y) < clear_radius_sq
+                    });
+                    if near_other {
+                        entry.dest_min_s = pt.arc_len;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            if let Some(slot) = table.get_mut(i * n + j) {
+                *slot = entry;
+            }
+        }
+    }
+
+    table
+}
+
+#[inline]
+fn classify_wire_bridge(
+    all_wires: &[Vec<SamplePoint>],
+    port_exemptions: &[PairPortExemption],
+    wire_idx: usize,
+    pt: SamplePoint,
+    cut_radius_sq: f32,
+    overpass_radius: f32,
+) -> (bool, bool) {
+    let n = all_wires.len();
+    let overpass_radius_sq = overpass_radius * overpass_radius;
+    let mut is_underpass_cut = false;
+    let mut is_overpass_lock = false;
+
+    for (j, other_wire) in all_wires.iter().enumerate() {
+        if wire_idx == j {
+            continue;
+        }
+        let pair_ij = port_exemptions.get(wire_idx * n + j).copied().unwrap_or_default();
+        if pair_ij.contains(pt.arc_len) {
+            continue;
+        }
+        let pair_ji = port_exemptions.get(j * n + wire_idx).copied().unwrap_or_default();
+
+        // Step by 2 along 1px-sampled other_wire (max error 0.5px, cuts inner loop work in half).
+        for other_pt in other_wire.iter().step_by(2) {
+            if (pt.x - other_pt.x).abs() >= overpass_radius
+                || (pt.y - other_pt.y).abs() >= overpass_radius
+                || pair_ji.contains(other_pt.arc_len)
+            {
+                continue;
+            }
+            let d2 = dist_sq(pt.x, pt.y, other_pt.x, other_pt.y);
+            if d2 < overpass_radius_sq {
+                let mid_x = 0.5 * (pt.x + other_pt.x);
+                let z_self = wire_elevation(wire_idx, mid_x);
+                let z_other = wire_elevation(j, mid_x);
+
+                if z_self < z_other && d2 < cut_radius_sq {
+                    is_underpass_cut = true;
+                    break;
+                } else if z_self >= z_other {
+                    is_overpass_lock = true;
+                }
+            }
+        }
+        if is_underpass_cut {
+            break;
+        }
+    }
+
+    (is_underpass_cut, is_overpass_lock)
+}
+
 // Injects an antisymmetric S-wave deflection centered on each underpass cut so pre-cut tangents miss the exit,
 // scaled by crossing angle sin^2(theta) so shallow crossings are never shifted into ambiguous alignment.
-fn apply_underpass_swerves(all_wires: &mut [Vec<SamplePoint>], cut_radius: f32) {
+fn apply_underpass_swerves(
+    all_wires: &mut [Vec<SamplePoint>],
+    wire_ports: &[WirePorts],
+    cut_radius: f32,
+) {
     // Scale spatial spread with amplitude so high MAX_SWERVE_AMP never folds/cusps the wire.
     let swerve_sigma: f32 = (7.0_f32).max(MAX_SWERVE_AMP * 0.85);
     let cut_radius_sq = cut_radius * cut_radius;
     let min_swerve_sep = (swerve_sigma * 3.2).max(26.0);
+    let clear_radius = (cut_radius + 4.0).max(PORT_FORK_CLEAR_RADIUS);
+    let port_exemptions = compute_shared_port_exemptions(all_wires, wire_ports, clear_radius);
+    let n = all_wires.len();
 
     let mut swerve_centers: Vec<(usize, f32, f32)> = Vec::new();
 
@@ -1070,10 +1218,17 @@ fn apply_underpass_swerves(all_wires: &mut [Vec<SamplePoint>], cut_radius: f32) 
                 if i == j {
                     continue;
                 }
+                let pair_ij = port_exemptions.get(i * n + j).copied().unwrap_or_default();
+                if pair_ij.contains(pt.arc_len) {
+                    continue;
+                }
+                let pair_ji = port_exemptions.get(j * n + i).copied().unwrap_or_default();
+
                 let mut crossing_cos: Option<f32> = None;
                 for other_pt in other_wire.iter().step_by(2) {
                     if (pt.x - other_pt.x).abs() >= cut_radius
                         || (pt.y - other_pt.y).abs() >= cut_radius
+                        || pair_ji.contains(other_pt.arc_len)
                     {
                         continue;
                     }
@@ -1552,7 +1707,6 @@ pub fn generate_path_captcha_impl(
     const UNDERPASS_CUT_RADIUS: f32 = 6.5;
     const UNDERPASS_CUT_RADIUS_SQ: f32 = UNDERPASS_CUT_RADIUS * UNDERPASS_CUT_RADIUS;
     const OVERPASS_SOLID_RADIUS: f32 = 9.0;
-    const OVERPASS_SOLID_RADIUS_SQ: f32 = OVERPASS_SOLID_RADIUS * OVERPASS_SOLID_RADIUS;
 
     // Empty halo radius around each number and solid-wire entry/exit lock.
     const BADGE_HALO_RADIUS: f32 = 10.5;
@@ -1623,7 +1777,7 @@ pub fn generate_path_captcha_impl(
     let mut dash_phases: Vec<f32> = Vec::with_capacity(total_wires);
     let mut wire_modulations: Vec<StrokeModulation> = Vec::with_capacity(total_wires);
     let mut clear_beziers: Vec<CubicBezier> = Vec::with_capacity(total_wires);
-    let mut wire_origin_ports: Vec<usize> = Vec::with_capacity(total_wires);
+    let mut wire_ports: Vec<WirePorts> = Vec::with_capacity(total_wires);
 
     // 1. Sample the real wires (originating from left ports 0..real_wires).
     for (port_idx, (&(lx, ly), &dest_idx)) in
@@ -1638,7 +1792,7 @@ pub fn generate_path_captcha_impl(
 
         accepted_coarse.push(best_coarse);
         clear_beziers.push(best_curve);
-        wire_origin_ports.push(port_idx);
+        wire_ports.push(WirePorts { origin: port_idx, dest: Some(dest_idx) });
         all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
         dash_phases.push(rng.random_range(0.0..34.0));
         wire_modulations.push(StrokeModulation::random(&mut rng));
@@ -1656,7 +1810,7 @@ pub fn generate_path_captcha_impl(
         let p0 = (lx + 18.0, ly);
         let p3 = (rx - 8.0, ry);
 
-        let shared_origin = wire_origin_ports.iter().position(|&p| p == port_idx);
+        let shared_origin = wire_ports.iter().position(|p| p.origin == port_idx);
         let shared_dest =
             dest_indices.get(..i).and_then(|slice| slice.iter().position(|&d| d == dest_idx));
 
@@ -1672,7 +1826,7 @@ pub fn generate_path_captcha_impl(
 
         accepted_coarse.push(best_coarse);
         clear_beziers.push(best_curve);
-        wire_origin_ports.push(port_idx);
+        wire_ports.push(WirePorts { origin: port_idx, dest: Some(dest_idx) });
         all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
         dash_phases.push(rng.random_range(0.0..34.0));
         wire_modulations.push(StrokeModulation::random(&mut rng));
@@ -1687,7 +1841,7 @@ pub fn generate_path_captcha_impl(
         };
         let &(lx, ly) = left_port_coords.get(port_idx).unwrap_or(&(14.0, HEIGHT as f32 * 0.5));
         let p0 = (lx + 18.0, ly);
-        let shared_origin = wire_origin_ports.iter().position(|&p| p == port_idx);
+        let shared_origin = wire_ports.iter().position(|p| p.origin == port_idx);
 
         let mut best_curve = CubicBezier { p0, p1: p0, p2: p0, p3: p0 };
         let mut best_coarse = [CoarsePoint::default(); COARSE_STEPS + 1];
@@ -1725,13 +1879,13 @@ pub fn generate_path_captcha_impl(
 
         accepted_coarse.push(best_coarse);
         clear_beziers.push(best_curve);
-        wire_origin_ports.push(port_idx);
+        wire_ports.push(WirePorts { origin: port_idx, dest: None });
         all_wires.push(best_curve.sample_by_arc_length(1.0, &mut rng));
         dash_phases.push(rng.random_range(0.0..34.0));
         wire_modulations.push(StrokeModulation::random(&mut rng));
     }
 
-    apply_underpass_swerves(&mut all_wires, UNDERPASS_CUT_RADIUS);
+    apply_underpass_swerves(&mut all_wires, &wire_ports, UNDERPASS_CUT_RADIUS);
 
     // Place sequential badges along each full-span wire + extra decoy badges around random arcs.
     let (per_wire_badges, mut all_badges) = select_wire_badges(
@@ -1978,6 +2132,8 @@ pub fn generate_path_captcha_impl(
     }
 
     // 3. Render intertwined wires with over/under bridge cuts, empty number halos, and dynamic stroke weights.
+    let port_exemptions =
+        compute_shared_port_exemptions(&all_wires, &wire_ports, PORT_FORK_CLEAR_RADIUS);
     for (i, ((wire, &dash_phase), modulation)) in
         all_wires.iter().zip(dash_phases.iter()).zip(wire_modulations.iter()).enumerate()
     {
@@ -2003,38 +2159,15 @@ pub fn generate_path_captcha_impl(
                 continue;
             }
 
-            let mut is_underpass_cut = false;
-            let mut is_overpass_lock = near_own_badge;
-
-            for (j, other_wire) in all_wires.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                // Step by 2 along 1px-sampled other_wire (max error 0.5px, cuts inner loop work in half).
-                for other_pt in other_wire.iter().step_by(2) {
-                    if (pt.x - other_pt.x).abs() >= OVERPASS_SOLID_RADIUS
-                        || (pt.y - other_pt.y).abs() >= OVERPASS_SOLID_RADIUS
-                    {
-                        continue;
-                    }
-                    let d2 = dist_sq(pt.x, pt.y, other_pt.x, other_pt.y);
-                    if d2 < OVERPASS_SOLID_RADIUS_SQ {
-                        let mid_x = 0.5 * (pt.x + other_pt.x);
-                        let z_self = wire_elevation(i, mid_x);
-                        let z_other = wire_elevation(j, mid_x);
-
-                        if z_self < z_other && d2 < UNDERPASS_CUT_RADIUS_SQ {
-                            is_underpass_cut = true;
-                            break;
-                        } else if z_self >= z_other {
-                            is_overpass_lock = true;
-                        }
-                    }
-                }
-                if is_underpass_cut {
-                    break;
-                }
-            }
+            let (is_underpass_cut, bridge_overpass_lock) = classify_wire_bridge(
+                &all_wires,
+                &port_exemptions,
+                i,
+                *pt,
+                UNDERPASS_CUT_RADIUS_SQ,
+                OVERPASS_SOLID_RADIUS,
+            );
+            let is_overpass_lock = near_own_badge || bridge_overpass_lock;
 
             let visible = if is_underpass_cut {
                 false
@@ -2189,5 +2322,107 @@ mod tests {
         assert_eq!(clean.prompt, debug.prompt);
         assert_eq!(clean.correct_answer, debug.correct_answer);
         assert_ne!(clean.webp_bytes, debug.webp_bytes);
+    }
+
+    fn sample_pristine_bezier(curve: CubicBezier) -> Vec<SamplePoint> {
+        const STEPS: usize = 500;
+        let mut pts = Vec::with_capacity(STEPS + 1);
+        for step in 0..=STEPS {
+            let t = step as f32 / STEPS as f32;
+            let (x, y) = curve.eval(t);
+            let (dx, dy) = curve.derivative(t);
+            let norm = fast_len(dx, dy).max(1e-5);
+            pts.push(SamplePoint { x, y, nx: -dy / norm, ny: dx / norm, arc_len: 0.0 });
+        }
+        recompute_arc_lengths(&mut pts);
+        pts
+    }
+
+    #[test]
+    fn shared_port_forks_preserve_endpoints_and_keep_mid_canvas_bridges() {
+        // Indices 2 and 7 satisfy wire_elevation(2, x) < wire_elevation(7, x) at x ~ 32 and x ~ 200.
+        let mut wires: Vec<Vec<SamplePoint>> = vec![Vec::new(); 8];
+        let mut ports: Vec<WirePorts> =
+            (0..8).map(|i| WirePorts { origin: i, dest: None }).collect();
+
+        let p0 = (32.0, 130.0);
+        let real_curve =
+            CubicBezier { p0, p1: (110.0, 45.0), p2: (260.0, 225.0), p3: (428.0, 175.0) };
+        let dead_curve =
+            CubicBezier { p0, p1: (110.0, 215.0), p2: (230.0, 55.0), p3: (310.0, 85.0) };
+
+        if let Some(slot) = wires.get_mut(2) {
+            *slot = sample_pristine_bezier(real_curve);
+        }
+        if let Some(slot) = wires.get_mut(7) {
+            *slot = sample_pristine_bezier(dead_curve);
+        }
+        if let Some(slot) = ports.get_mut(2) {
+            *slot = WirePorts { origin: 2, dest: Some(0) };
+        }
+        if let Some(slot) = ports.get_mut(7) {
+            *slot = WirePorts { origin: 2, dest: None };
+        }
+
+        let before_wire_2 = wires.get(2).cloned().unwrap();
+        apply_underpass_swerves(&mut wires, &ports, 6.5);
+        let after_wire_2 = wires.get(2).unwrap();
+
+        // Points right at the shared origin fork remain unswerved.
+        for (orig, swerved) in before_wire_2.iter().zip(after_wire_2.iter()).take(10) {
+            assert!(
+                dist_sq(orig.x, orig.y, swerved.x, swerved.y) < 1e-4,
+                "unexpected swerve near shared origin port at s={}",
+                orig.arc_len,
+            );
+        }
+
+        let exemptions = compute_shared_port_exemptions(&wires, &ports, PORT_FORK_CLEAR_RADIUS);
+        let wire_2 = wires.get(2).unwrap();
+
+        // No underpass cut occurs anywhere in the initial shared-port fork (s <= 35px).
+        let fork_cut = wire_2.iter().filter(|pt| pt.arc_len <= 35.0).any(|pt| {
+            let (cut, _) = classify_wire_bridge(&wires, &exemptions, 2, *pt, 6.5 * 6.5, 9.0);
+            cut
+        });
+        assert!(!fork_cut, "real wire severed inside shared origin port fork");
+
+        // The genuine mid-canvas crossing between the same two wires still receives its underpass cut.
+        let mid_cut = wire_2.iter().filter(|pt| pt.arc_len > 60.0).any(|pt| {
+            let (cut, _) = classify_wire_bridge(&wires, &exemptions, 2, *pt, 6.5 * 6.5, 9.0);
+            cut
+        });
+        assert!(mid_cut, "mid-canvas crossing between shared-port wires lost its bridge cut");
+
+        // Verify shared destination ports also remain uncut inside the terminal convergence funnel.
+        let p3 = (428.0, 140.0);
+        let mut dest_wires = vec![
+            sample_pristine_bezier(CubicBezier {
+                p0: (32.0, 60.0),
+                p1: (160.0, 60.0),
+                p2: (330.0, 90.0),
+                p3,
+            }),
+            sample_pristine_bezier(CubicBezier {
+                p0: (32.0, 220.0),
+                p1: (160.0, 220.0),
+                p2: (330.0, 190.0),
+                p3,
+            }),
+        ];
+        let dest_ports =
+            [WirePorts { origin: 0, dest: Some(3) }, WirePorts { origin: 1, dest: Some(3) }];
+        apply_underpass_swerves(&mut dest_wires, &dest_ports, 6.5);
+        let dest_exempt =
+            compute_shared_port_exemptions(&dest_wires, &dest_ports, PORT_FORK_CLEAR_RADIUS);
+        for (idx, w) in dest_wires.iter().enumerate() {
+            let total = w.last().map_or(0.0, |p| p.arc_len);
+            let funnel_cut = w.iter().filter(|pt| total - pt.arc_len <= 35.0).any(|pt| {
+                let (cut, _) =
+                    classify_wire_bridge(&dest_wires, &dest_exempt, idx, *pt, 6.5 * 6.5, 9.0);
+                cut
+            });
+            assert!(!funnel_cut, "wire {idx} severed inside shared destination port funnel");
+        }
     }
 }
