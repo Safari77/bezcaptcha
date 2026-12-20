@@ -71,6 +71,25 @@ const MAX_PAYLOAD_LEN: usize = NONCE_HEX_LEN + 1 + MAX_TIMESTAMP_LEN + 1 + MAX_A
 
 const ATTEMPT_PRUNE_INTERVAL_SECS: u64 = 30;
 
+/// Error returned when minting a signed CAPTCHA token fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum TokenError {
+    /// The trimmed answer exceeds [`MAX_ANSWER_BYTES`].
+    #[error("answer too long")]
+    AnswerTooLong,
+}
+
+impl TokenError {
+    /// Returns a static, lowercase reason string suitable for JSON API responses.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnswerTooLong => "answer too long",
+        }
+    }
+}
+
 /// Error returned when CAPTCHA token or answer verification fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
@@ -156,6 +175,7 @@ struct AttemptStore {
     max_entries: usize,
     max_failed_attempts: u32,
     next_prune_unix: u64,
+    last_prune_unix: Option<u64>,
 }
 
 impl AttemptStore {
@@ -165,17 +185,20 @@ impl AttemptStore {
             max_entries,
             max_failed_attempts: max_failed_attempts.max(1),
             next_prune_unix: 0,
+            last_prune_unix: None,
         }
     }
 
-    fn prune_if_needed(&mut self, now_unix: u64) {
-        if now_unix < self.next_prune_unix {
-            return;
-        }
-
+    fn prune(&mut self, now_unix: u64) {
         self.entries.retain(|_, attempt| attempt.expires_at_unix >= now_unix);
-
+        self.last_prune_unix = Some(now_unix);
         self.next_prune_unix = now_unix.saturating_add(ATTEMPT_PRUNE_INTERVAL_SECS);
+    }
+
+    fn prune_if_needed(&mut self, now_unix: u64) {
+        if now_unix >= self.next_prune_unix {
+            self.prune(now_unix);
+        }
     }
 
     // Reserves an attempt before any expensive verification work.
@@ -205,7 +228,12 @@ impl AttemptStore {
         }
 
         if self.entries.len() >= self.max_entries {
-            return Err(VerifyError::AttemptStoreFull);
+            if self.last_prune_unix != Some(now_unix) {
+                self.prune(now_unix);
+            }
+            if self.entries.len() >= self.max_entries {
+                return Err(VerifyError::AttemptStoreFull);
+            }
         }
 
         self.entries.insert(
@@ -214,6 +242,12 @@ impl AttemptStore {
         );
 
         Ok(())
+    }
+
+    fn rollback_unfailed(&mut self, nonce: &[u8; 16]) {
+        if self.entries.get(nonce).is_some_and(|attempt| attempt.failed_attempts == 0) {
+            self.entries.remove(nonce);
+        }
     }
 
     fn record_failure(&mut self, nonce: &[u8; 16]) {
@@ -272,6 +306,11 @@ impl SpentNonceStore {
             }
         }
         self.current_epoch = now_epoch;
+    }
+
+    fn is_spent(&mut self, nonce: &[u8; 16], now_unix: u64) -> bool {
+        self.rotate_if_needed(now_unix);
+        self.buckets.iter().any(|bucket| bucket.contains(nonce))
     }
 
     /// Rejects previously seen nonces and records `nonce` in the active generation bucket.
@@ -444,13 +483,21 @@ pub fn compute_shake256_mac(
 /// Generates a cryptographically random 16-byte nonce, normalizes the answer (trimmed and
 /// uppercased), and produces a colon-delimited hex token of the form:
 /// `<nonce_hex>:<expires_at_unix>:<issue_mac_hex>:<answer_mac_hex>`.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`TokenError::AnswerTooLong`] if `answer.trim()` exceeds [`MAX_ANSWER_BYTES`].
 pub fn create_captcha_token(
     answer: &str,
     expires_at_unix: u64,
     secret: &[u8],
     hardness: Hardness,
-) -> String {
+) -> Result<String, TokenError> {
+    let trimmed = answer.trim();
+    if trimmed.len() > MAX_ANSWER_BYTES {
+        return Err(TokenError::AnswerTooLong);
+    }
+
     let mut nonce_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut nonce_bytes);
 
@@ -477,31 +524,17 @@ pub fn create_captcha_token(
     let issue_mac = compute_shake256_mac(secret, hardness, b"issue", issue_slice);
 
     // 2. MAC binding the valid answer to the nonce and expiry.
-    let trimmed = answer.trim();
-    let answer_mac = if trimmed.len() <= MAX_ANSWER_BYTES {
-        let mut norm_buf = [0u8; MAX_ANSWER_BYTES];
-        let norm_slice = norm_buf.get_mut(..trimmed.len()).unwrap_or_default();
-        norm_slice.copy_from_slice(trimmed.as_bytes());
-        norm_slice.make_ascii_uppercase();
+    let mut norm_buf = [0u8; MAX_ANSWER_BYTES];
+    let norm_slice = norm_buf.get_mut(..trimmed.len()).ok_or(TokenError::AnswerTooLong)?;
+    norm_slice.copy_from_slice(trimmed.as_bytes());
+    norm_slice.make_ascii_uppercase();
 
-        let mut answer_payload = [0u8; MAX_PAYLOAD_LEN];
-        let answer_len = copy_fields_into(
-            &mut answer_payload,
-            &[&nonce_hex_buf, b":", ts_bytes, b":", norm_slice],
-        )
-        .unwrap_or_default();
-        let answer_slice = answer_payload.get(..answer_len).unwrap_or_default();
-        compute_shake256_mac(secret, hardness, b"answer", answer_slice)
-    } else {
-        let mut answer_payload =
-            String::with_capacity(NONCE_HEX_LEN + 1 + ts_len + 1 + trimmed.len());
-        answer_payload.push_str(nonce_str);
-        answer_payload.push(':');
-        answer_payload.push_str(ts_str);
-        answer_payload.push(':');
-        answer_payload.push_str(&trimmed.to_ascii_uppercase());
-        compute_shake256_mac(secret, hardness, b"answer", answer_payload.as_bytes())
-    };
+    let mut answer_payload = [0u8; MAX_PAYLOAD_LEN];
+    let answer_len =
+        copy_fields_into(&mut answer_payload, &[&nonce_hex_buf, b":", ts_bytes, b":", norm_slice])
+            .unwrap_or_default();
+    let answer_slice = answer_payload.get(..answer_len).unwrap_or_default();
+    let answer_mac = compute_shake256_mac(secret, hardness, b"answer", answer_slice);
 
     let mut issue_mac_hex = [0u8; SIGNATURE_HEX_LEN];
     let mut answer_mac_hex = [0u8; SIGNATURE_HEX_LEN];
@@ -519,7 +552,7 @@ pub fn create_captcha_token(
     token.push_str(std::str::from_utf8(&issue_mac_hex).unwrap_or_default());
     token.push(':');
     token.push_str(std::str::from_utf8(&answer_mac_hex).unwrap_or_default());
-    token
+    Ok(token)
 }
 
 /// Verifies a submitted CAPTCHA token and user answer against a specified [`Hardness`] level.
@@ -527,10 +560,11 @@ pub fn create_captcha_token(
 /// Evaluates validity through the following defense pipeline:
 /// 1. Bounds-checks raw input lengths against [`MAX_TOKEN_LEN`] and [`MAX_ANSWER_BYTES`].
 /// 2. Validates timestamp freshness within `[now_unix, now_unix + CHALLENGE_TTL_SECS]`.
-/// 3. Validates the issuance MAC before modifying state to prevent forged-token rate-limit exhaustion.
-/// 4. Checks attempt cooldown ([`ATTEMPT_INTERVAL_SECS`]) and limits via the internal attempt store.
-/// 5. Validates the answer MAC against normalized user input in constant time.
-/// 6. Marks the nonce as spent in [`SpentNonceStore`] to protect against replay attacks.
+/// 3. Validates the issuance MAC before accessing state to prevent forged-token store exhaustion.
+/// 4. Rejects already-redeemed nonces via [`SpentNonceStore`] before reserving attempt state.
+/// 5. Checks attempt cooldown ([`ATTEMPT_INTERVAL_SECS`]) and limits via the internal attempt store.
+/// 6. Validates the answer MAC against normalized user input in constant time.
+/// 7. Marks the nonce as spent in [`SpentNonceStore`] and clears attempt state to prevent replay attacks.
 ///
 /// # Errors
 ///
@@ -614,6 +648,16 @@ pub fn verify_captcha_token_with_hardness(
     hex::decode_to_slice(answer_mac_hex, &mut answer_signature_bytes)
         .map_err(|_| VerifyError::InvalidSignatureEncoding)?;
 
+    // Reject already-redeemed tokens before touching AttemptStore so replays leave zero attempt state.
+    {
+        let mut spent =
+            state.spent_nonces.lock().map_err(|_| VerifyError::NonceStoreUnavailable)?;
+
+        if spent.is_spent(&nonce_bytes, now_unix) {
+            return Err(VerifyError::AlreadyUsed);
+        }
+    }
+
     // Reserve attempt only after authentic issuance is proven, preventing forged-token bucket exhaustion.
     {
         let mut attempts =
@@ -655,7 +699,17 @@ pub fn verify_captcha_token_with_hardness(
         let mut spent =
             state.spent_nonces.lock().map_err(|_| VerifyError::NonceStoreUnavailable)?;
 
-        spent.check_and_insert(nonce_bytes, now_unix)?;
+        if let Err(err) = spent.check_and_insert(nonce_bytes, now_unix) {
+            drop(spent);
+            if let Ok(mut attempts) = state.attempts.lock() {
+                match err {
+                    VerifyError::AlreadyUsed => attempts.record_success(&nonce_bytes),
+                    VerifyError::NonceStoreFull => attempts.rollback_unfailed(&nonce_bytes),
+                    _ => {}
+                }
+            }
+            return Err(err);
+        }
     }
 
     let mut attempts = state.attempts.lock().map_err(|_| VerifyError::AttemptStoreUnavailable)?;
@@ -689,6 +743,7 @@ const _: () = {
     assert_send_sync::<ChallengeResponse>();
     assert_send_sync::<VerifyRequest>();
     assert_send_sync::<VerifyResponse>();
+    assert_send_sync::<TokenError>();
     assert_send_sync::<VerifyError>();
     assert_send_sync::<Hardness>();
     assert_send_sync::<CaptchaChallenge>();
@@ -761,7 +816,8 @@ mod tests {
         let now = 1_000_000;
         let expires_at = now + 60;
 
-        let token = create_captcha_token("REAL_ANSWER", expires_at, &secret, Hardness::Easy);
+        let token =
+            create_captcha_token("REAL_ANSWER", expires_at, &secret, Hardness::Easy).unwrap();
 
         let res =
             verify_captcha_token_with_hardness("WRONG_ANSWER", &token, &state, Hardness::Easy, now);
@@ -781,7 +837,7 @@ mod tests {
         let now = 1_000_000;
         let expires_at = now + 60;
 
-        let token = create_captcha_token("CORRECT", expires_at, &secret, Hardness::Easy);
+        let token = create_captcha_token("CORRECT", expires_at, &secret, Hardness::Easy).unwrap();
 
         let res =
             verify_captcha_token_with_hardness("correct", &token, &state, Hardness::Easy, now);
@@ -826,5 +882,127 @@ mod tests {
         for err in variants {
             assert_eq!(err.to_string(), err.as_str());
         }
+    }
+
+    #[test]
+    fn test_token_error_display_matches_as_str() {
+        let err = TokenError::AnswerTooLong;
+        assert_eq!(err.to_string(), err.as_str());
+    }
+
+    #[test]
+    fn test_create_captcha_token_enforces_max_trimmed_answer_bytes() {
+        let secret = [0x55u8; 32];
+        let state = AppState::with_capacity_and_hardness(secret, 10, Hardness::Easy);
+        let now = 1_000_000;
+        let expires_at = now + 60;
+
+        let too_long = "A".repeat(MAX_ANSWER_BYTES + 1);
+        assert_eq!(
+            create_captcha_token(&too_long, expires_at, &secret, Hardness::Easy),
+            Err(TokenError::AnswerTooLong),
+        );
+
+        // Surrounding whitespace beyond MAX_ANSWER_BYTES trims down to the exact boundary.
+        let exact_core = "a".repeat(MAX_ANSWER_BYTES);
+        let padded = format!("   {exact_core}   ");
+        let token = create_captcha_token(&padded, expires_at, &secret, Hardness::Easy).unwrap();
+        let res = verify_captcha_token_with_hardness(
+            &exact_core.to_ascii_uppercase(),
+            &token,
+            &state,
+            Hardness::Easy,
+            now,
+        );
+        assert_eq!(res, Ok(()));
+    }
+
+    #[test]
+    fn test_attempt_store_prunes_expired_entries_on_capacity() {
+        let secret = [0x66u8; 32];
+        let state = AppState::with_capacity_and_hardness(secret, 2, Hardness::Easy);
+        let now = 1_000_000;
+        let short_expiry = now + 5;
+
+        let t1 = create_captcha_token("ANS1", short_expiry, &secret, Hardness::Easy).unwrap();
+        let t2 = create_captcha_token("ANS2", short_expiry, &secret, Hardness::Easy).unwrap();
+        let t3 = create_captcha_token("ANS3", now + 60, &secret, Hardness::Easy).unwrap();
+
+        assert_eq!(
+            verify_captcha_token_with_hardness("WRONG", &t1, &state, Hardness::Easy, now),
+            Err(VerifyError::IncorrectAnswer),
+        );
+        assert_eq!(
+            verify_captcha_token_with_hardness("WRONG", &t2, &state, Hardness::Easy, now),
+            Err(VerifyError::IncorrectAnswer),
+        );
+
+        // Both slots hold live entries at now + 2.
+        assert_eq!(
+            verify_captcha_token_with_hardness("ANS3", &t3, &state, Hardness::Easy, now + 2),
+            Err(VerifyError::AttemptStoreFull),
+        );
+
+        // At now + 6 (inside the 30-second periodic prune interval), t1 and t2 are expired
+        // and evicted on demand so t3 verifies cleanly.
+        assert_eq!(
+            verify_captcha_token_with_hardness("ANS3", &t3, &state, Hardness::Easy, now + 6),
+            Ok(()),
+        );
+    }
+
+    #[test]
+    fn test_replaying_redeemed_token_keeps_attempt_store_empty() {
+        let secret = [0x77u8; 32];
+        let state = AppState::with_capacity_and_hardness(secret, 2, Hardness::Easy);
+        let now = 1_000_000;
+        let expires_at = now + 60;
+
+        let token = create_captcha_token("SOLVED", expires_at, &secret, Hardness::Easy).unwrap();
+        assert_eq!(
+            verify_captcha_token_with_hardness("SOLVED", &token, &state, Hardness::Easy, now),
+            Ok(()),
+        );
+
+        // Immediate replay, replay inside the 3-second cooldown window, and wrong-answer replay
+        // all return AlreadyUsed and insert zero entries into AttemptStore.
+        assert_eq!(
+            verify_captcha_token_with_hardness("SOLVED", &token, &state, Hardness::Easy, now),
+            Err(VerifyError::AlreadyUsed),
+        );
+        assert_eq!(
+            verify_captcha_token_with_hardness("SOLVED", &token, &state, Hardness::Easy, now + 1),
+            Err(VerifyError::AlreadyUsed),
+        );
+        assert_eq!(
+            verify_captcha_token_with_hardness("WRONG", &token, &state, Hardness::Easy, now + 2),
+            Err(VerifyError::AlreadyUsed),
+        );
+
+        let attempts = state.attempts.lock().unwrap();
+        assert_eq!(attempts.entries.len(), 0);
+    }
+
+    #[test]
+    fn test_nonce_store_full_rolls_back_fresh_attempt_reservation() {
+        let secret = [0x88u8; 32];
+        let state = AppState::with_capacity_and_hardness(secret, 1, Hardness::Easy);
+        let now = 1_000_000;
+        let expires_at = now + 60;
+
+        let t1 = create_captcha_token("FIRST", expires_at, &secret, Hardness::Easy).unwrap();
+        let t2 = create_captcha_token("SECOND", expires_at, &secret, Hardness::Easy).unwrap();
+
+        assert_eq!(
+            verify_captcha_token_with_hardness("FIRST", &t1, &state, Hardness::Easy, now),
+            Ok(()),
+        );
+        assert_eq!(
+            verify_captcha_token_with_hardness("SECOND", &t2, &state, Hardness::Easy, now),
+            Err(VerifyError::NonceStoreFull),
+        );
+
+        let attempts = state.attempts.lock().unwrap();
+        assert_eq!(attempts.entries.len(), 0);
     }
 }

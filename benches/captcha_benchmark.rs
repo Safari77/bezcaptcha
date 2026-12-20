@@ -30,12 +30,9 @@ fn bench_token_operations(c: &mut Criterion) {
 
     group.bench_function("create_captcha_token", |b| {
         b.iter(|| {
-            std::hint::black_box(create_captcha_token(
-                "73B49E",
-                expires_at_unix,
-                &secret,
-                hardness,
-            ));
+            std::hint::black_box(
+                create_captcha_token("73B49E", expires_at_unix, &secret, hardness).unwrap(),
+            );
         });
     });
 
@@ -59,7 +56,7 @@ fn bench_token_operations(c: &mut Criterion) {
     // Profile valid token verification using iter_batched to provide a fresh, unspent token per iteration.
     group.bench_function("verify_valid_token_success", |b| {
         b.iter_batched(
-            || create_captcha_token("73B49E", expires_at_unix, &secret, hardness),
+            || create_captcha_token("73B49E", expires_at_unix, &secret, hardness).unwrap(),
             |token| {
                 let _ =
                     std::hint::black_box(verify_captcha_token("73B49E", &token, &state, now_unix));

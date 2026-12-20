@@ -60,7 +60,8 @@ async fn get_challenge_handler(
         expires_at,
         &state.mac_secret,
         hardness,
-    );
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let base64_webp = BASE64.encode(&active_challenge.webp_bytes);
     let image_data_url = format!("data:image/webp;base64,{base64_webp}");

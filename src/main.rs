@@ -39,7 +39,8 @@ async fn get_challenge_handler(
     let now = current_unix_time();
     let expires_at = now.saturating_add(CHALLENGE_TTL_SECS);
     let token =
-        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness);
+        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let base64_webp = BASE64.encode(&challenge.webp_bytes);
     let image_data_url = format!("data:image/webp;base64,{base64_webp}");

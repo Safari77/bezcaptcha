@@ -93,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let now = current_unix_time();
     let expires_at = now.saturating_add(CHALLENGE_TTL_SECS);
     let token =
-        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness);
+        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness)?;
     println!("      Minted Token: {token}");
     // 3. Verify captcha check logic.
     println!("\n[3/3] Running verification checks...");
@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Test C: Incorrect answer verification fails.
     let token_for_wrong_answer =
-        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness);
+        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness)?;
     let wrong_answer = "0".repeat(challenge.correct_answer.len());
     match verify_captcha_token(&wrong_answer, &token_for_wrong_answer, &state, now) {
         Err(VerifyError::IncorrectAnswer) => {
@@ -129,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Test D: Case insensitivity and whitespace trimming.
     let token_for_case_test =
-        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness);
+        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness)?;
     let case_varied_answer = format!("  {}  ", challenge.correct_answer.to_ascii_lowercase());
     match verify_captcha_token(&case_varied_answer, &token_for_case_test, &state, now) {
         Ok(()) => println!("  [PASS] Case-insensitivity and whitespace trimming validated"),
@@ -139,7 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Test E: Expired challenge rejected.
     let token_expired =
-        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness);
+        create_captcha_token(&challenge.correct_answer, expires_at, &state.mac_secret, hardness)?;
     let past_expiry = expires_at + 1;
     match verify_captcha_token(&challenge.correct_answer, &token_expired, &state, past_expiry) {
         Err(VerifyError::Expired) => println!("  [PASS] Expired token rejected"),
@@ -209,7 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             DEFAULT_MAX_FAILED_ATTEMPTS,
         );
         let lvl_token =
-            create_captcha_token(&ch.correct_answer, expires_at, &lvl_state.mac_secret, level);
+            create_captcha_token(&ch.correct_answer, expires_at, &lvl_state.mac_secret, level)?;
         verify_captcha_token(&ch.correct_answer, &lvl_token, &lvl_state, now)
             .map_err(|e| format!("verification failed for hardness {level}: {e}"))?;
         println!(
