@@ -1185,17 +1185,65 @@ fn compute_shared_port_exemptions(
     table
 }
 
+#[derive(Clone, Copy)]
+struct WireWave {
+    freq: f32,
+    phase: f32,
+    swerve_flip: bool,
+}
+
+impl WireWave {
+    #[inline]
+    fn elevation_at(self, x: f32) -> f32 {
+        (x * self.freq + self.phase).sin()
+    }
+}
+
+// Generates per-challenge randomized 3D elevation waves with stratified, shuffled phases
+// so over/under bridge polarity leaks zero wire-index information while avoiding phase ties.
+fn sample_wire_waves<R: Rng>(count: usize, rng: &mut R) -> Vec<WireWave> {
+    let denom = (count.max(1)) as f32;
+    let base_phase = rng.random_range(0.0..(2.0 * PI));
+    let freq = rng.random_range(0.033_f32..0.044_f32);
+    let mut phases: Vec<f32> = (0..count)
+        .map(|slot| {
+            let jitter = rng.random_range(-0.22_f32..0.22_f32);
+            (base_phase + ((slot as f32) + jitter) * (2.0 * PI / denom)).rem_euclid(2.0 * PI)
+        })
+        .collect();
+    phases.shuffle(rng);
+
+    phases
+        .into_iter()
+        .map(|phase| WireWave { freq, phase, swerve_flip: rng.random_bool(0.5) })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct BridgeRadii {
+    cut_sq: f32,
+    overpass: f32,
+}
+
+#[inline]
+fn wire_elevation_at(wire_waves: &[WireWave], wire_idx: usize, x: f32) -> f32 {
+    wire_waves
+        .get(wire_idx)
+        .copied()
+        .map_or_else(|| (x * 0.038 + (wire_idx as f32) * 1.73).sin(), |w| w.elevation_at(x))
+}
+
 #[inline]
 fn classify_wire_bridge(
     all_wires: &[Vec<SamplePoint>],
     port_exemptions: &[PairPortExemption],
+    wire_waves: &[WireWave],
     wire_idx: usize,
     pt: SamplePoint,
-    cut_radius_sq: f32,
-    overpass_radius: f32,
+    radii: BridgeRadii,
 ) -> (bool, bool) {
     let n = all_wires.len();
-    let overpass_radius_sq = overpass_radius * overpass_radius;
+    let overpass_radius_sq = radii.overpass * radii.overpass;
     let mut is_underpass_cut = false;
     let mut is_overpass_lock = false;
 
@@ -1211,8 +1259,8 @@ fn classify_wire_bridge(
 
         // Step by 2 along 1px-sampled other_wire (max error 0.5px, cuts inner loop work in half).
         for other_pt in other_wire.iter().step_by(2) {
-            if (pt.x - other_pt.x).abs() >= overpass_radius
-                || (pt.y - other_pt.y).abs() >= overpass_radius
+            if (pt.x - other_pt.x).abs() >= radii.overpass
+                || (pt.y - other_pt.y).abs() >= radii.overpass
                 || pair_ji.contains(other_pt.arc_len)
             {
                 continue;
@@ -1220,10 +1268,10 @@ fn classify_wire_bridge(
             let d2 = dist_sq(pt.x, pt.y, other_pt.x, other_pt.y);
             if d2 < overpass_radius_sq {
                 let mid_x = 0.5 * (pt.x + other_pt.x);
-                let z_self = wire_elevation(wire_idx, mid_x);
-                let z_other = wire_elevation(j, mid_x);
+                let z_self = wire_elevation_at(wire_waves, wire_idx, mid_x);
+                let z_other = wire_elevation_at(wire_waves, j, mid_x);
 
-                if z_self < z_other && d2 < cut_radius_sq {
+                if z_self < z_other && d2 < radii.cut_sq {
                     is_underpass_cut = true;
                     break;
                 } else if z_self >= z_other {
@@ -1244,6 +1292,7 @@ fn classify_wire_bridge(
 fn apply_underpass_swerves(
     all_wires: &mut [Vec<SamplePoint>],
     wire_ports: &[WirePorts],
+    wire_waves: &[WireWave],
     cut_radius: f32,
 ) {
     // Scale spatial spread with amplitude so high MAX_SWERVE_AMP never folds/cusps the wire.
@@ -1321,11 +1370,16 @@ fn apply_underpass_swerves(
 
                 if let Some((d2, other_pt)) = closest {
                     let mid_x = 0.5 * (pt.x + other_pt.x);
-                    if wire_elevation(i, mid_x) < wire_elevation(j, mid_x) {
+                    if wire_elevation_at(wire_waves, i, mid_x)
+                        < wire_elevation_at(wire_waves, j, mid_x)
+                    {
                         let cos_ang = (pt.nx * other_pt.nx + pt.ny * other_pt.ny).abs();
                         let sin_sq = (1.0 - cos_ang * cos_ang).clamp(0.0, 1.0);
                         let signed_amp = if sin_sq > 0.25 {
-                            let sign = if (i + j).is_multiple_of(2) { 1.0 } else { -1.0 };
+                            let flip_i = wire_waves.get(i).is_some_and(|w| w.swerve_flip);
+                            let flip_j = wire_waves.get(j).is_some_and(|w| w.swerve_flip);
+                            let parity = (i + j).is_multiple_of(2) ^ flip_i ^ flip_j;
+                            let sign = if parity { 1.0 } else { -1.0 };
                             sign * MAX_SWERVE_AMP * sin_sq
                         } else {
                             0.0
@@ -1395,12 +1449,6 @@ fn apply_underpass_swerves(
     }
 }
 
-// Smooth 3D elevation wave so wires weave over and under each other rather than stacking flat.
-#[inline]
-fn wire_elevation(wire_idx: usize, x: f32) -> f32 {
-    (x * 0.038 + (wire_idx as f32) * 1.73).sin()
-}
-
 // Asymmetric dash-dot-dash cadence (period = 34px) with spatial chirp modulation to defeat
 // fixed-stride Hough/Radon transforms.
 #[inline]
@@ -1408,6 +1456,17 @@ fn is_dash_on(arc_len: f32, phase_offset: f32) -> bool {
     let warped_s = arc_len + 9.5 * (arc_len * 0.021 + phase_offset * 0.18).sin();
     let pos = (warped_s + phase_offset).rem_euclid(34.0);
     (pos < 14.0) || (19.0..28.0).contains(&pos)
+}
+
+#[inline]
+fn decoy_arc_step_visible(
+    d2_self: f32,
+    halo_radius_sq: f32,
+    solid_lock_radius_sq: f32,
+    arc_s: f32,
+    dash_phase: f32,
+) -> bool {
+    d2_self > halo_radius_sq && (d2_self <= solid_lock_radius_sq || is_dash_on(arc_s, dash_phase))
 }
 
 // A decoy badge must not touch another wire. Besides making ownership ambiguous,
@@ -2029,7 +2088,8 @@ pub fn generate_path_captcha_impl(
         wire_modulations.push(StrokeModulation::random(&mut rng));
     }
 
-    apply_underpass_swerves(&mut all_wires, &wire_ports, UNDERPASS_CUT_RADIUS);
+    let wire_waves = sample_wire_waves(all_wires.len(), &mut rng);
+    apply_underpass_swerves(&mut all_wires, &wire_ports, &wire_waves, UNDERPASS_CUT_RADIUS);
 
     // Place sequential badges along each full-span wire + extra decoy badges around random arcs.
     let (per_wire_badges, mut all_badges) = select_wire_badges(
@@ -2126,17 +2186,19 @@ pub fn generate_path_captcha_impl(
     let grid_max_y = (HEIGHT as f32) - 14.0;
 
     // 1. Draw curved decoy arcs passing directly through each decoy badge's halo so
-    // decoy numbers have realistic stroke entry/exit tangents and modulated stroke weights.
+    // decoy numbers have realistic stroke entry/exit tangents, random dash phases, and modulated stroke weights.
     for decoy_badge in &decoy_arc_badges {
         let bx = decoy_badge.x as f32;
         let by = decoy_badge.y as f32;
         let theta0 = decoy_badge.ty.atan2(decoy_badge.tx);
         let curvature = rng.random_range(-0.025_f32..0.025_f32);
-        let half_len: i32 = rng.random_range(18..=26);
+        let neg_len: i32 = rng.random_range(18..=27);
+        let pos_len: i32 = rng.random_range(18..=27);
+        let arc_dash_phase = rng.random_range(0.0..34.0);
         let modulation = StrokeModulation::random(&mut rng);
 
         let mut prev_pt: Option<(f32, f32)> = None;
-        for step in -half_len..=half_len {
+        for step in -neg_len..=pos_len {
             let s = step as f32;
             let ang = theta0 + curvature * s;
             let (sin_a, cos_a) = ang.sin_cos();
@@ -2148,19 +2210,32 @@ pub fn generate_path_captcha_impl(
                 continue;
             }
 
+            let arc_s = (step + neg_len) as f32;
             let d2_self = dist_sq(x, y, bx, by);
-            let visible = d2_self > BADGE_HALO_RADIUS_SQ
-                && (d2_self <= BADGE_SOLID_LOCK_RADIUS_SQ || step.rem_euclid(19) < 12)
-                && pt_clear_of_badges_and_wires(x, y);
+            let visible = decoy_arc_step_visible(
+                d2_self,
+                BADGE_HALO_RADIUS_SQ,
+                BADGE_SOLID_LOCK_RADIUS_SQ,
+                arc_s,
+                arc_dash_phase,
+            ) && pt_clear_of_badges_and_wires(x, y);
 
             if visible {
                 if let Some((px, py)) = prev_pt {
-                    let radius = modulation.radius_at((step + half_len) as f32);
+                    let dx = x - px;
+                    let dy = y - py;
+                    let seg_len = fast_len(dx, dy);
+                    let normal = if seg_len > 1e-4 {
+                        (-dy / seg_len, dx / seg_len)
+                    } else {
+                        (-sin_a, cos_a)
+                    };
+                    let radius = modulation.radius_at(arc_s);
                     draw_modulated_segment_mut(
                         &mut img,
                         (px, py),
                         (x, y),
-                        (-sin_a, cos_a),
+                        normal,
                         radius,
                         stroke_color,
                     );
@@ -2306,10 +2381,10 @@ pub fn generate_path_captcha_impl(
             let (is_underpass_cut, bridge_overpass_lock) = classify_wire_bridge(
                 &all_wires,
                 &port_exemptions,
+                &wire_waves,
                 i,
                 *pt,
-                UNDERPASS_CUT_RADIUS_SQ,
-                OVERPASS_SOLID_RADIUS,
+                BridgeRadii { cut_sq: UNDERPASS_CUT_RADIUS_SQ, overpass: OVERPASS_SOLID_RADIUS },
             );
             let is_overpass_lock = near_own_badge || bridge_overpass_lock;
 
@@ -2508,8 +2583,13 @@ mod tests {
             *slot = WirePorts { origin: 2, dest: None };
         }
 
+        let test_waves: Vec<WireWave> = (0..8)
+            .map(|idx| WireWave { freq: 0.038, phase: (idx as f32) * 1.73, swerve_flip: false })
+            .collect();
+        let radii = BridgeRadii { cut_sq: 6.5 * 6.5, overpass: 9.0 };
+
         let before_wire_2 = wires.get(2).cloned().unwrap();
-        apply_underpass_swerves(&mut wires, &ports, 6.5);
+        apply_underpass_swerves(&mut wires, &ports, &test_waves, 6.5);
         let after_wire_2 = wires.get(2).unwrap();
 
         // Points right at the shared origin fork remain unswerved.
@@ -2526,14 +2606,14 @@ mod tests {
 
         // No underpass cut occurs anywhere in the initial shared-port fork (s <= 35px).
         let fork_cut = wire_2.iter().filter(|pt| pt.arc_len <= 35.0).any(|pt| {
-            let (cut, _) = classify_wire_bridge(&wires, &exemptions, 2, *pt, 6.5 * 6.5, 9.0);
+            let (cut, _) = classify_wire_bridge(&wires, &exemptions, &test_waves, 2, *pt, radii);
             cut
         });
         assert!(!fork_cut, "real wire severed inside shared origin port fork");
 
         // The genuine mid-canvas crossing between the same two wires still receives its underpass cut.
         let mid_cut = wire_2.iter().filter(|pt| pt.arc_len > 60.0).any(|pt| {
-            let (cut, _) = classify_wire_bridge(&wires, &exemptions, 2, *pt, 6.5 * 6.5, 9.0);
+            let (cut, _) = classify_wire_bridge(&wires, &exemptions, &test_waves, 2, *pt, radii);
             cut
         });
         assert!(mid_cut, "mid-canvas crossing between shared-port wires lost its bridge cut");
@@ -2556,14 +2636,18 @@ mod tests {
         ];
         let dest_ports =
             [WirePorts { origin: 0, dest: Some(3) }, WirePorts { origin: 1, dest: Some(3) }];
-        apply_underpass_swerves(&mut dest_wires, &dest_ports, 6.5);
+        let dest_waves = [
+            WireWave { freq: 0.038, phase: 0.0, swerve_flip: false },
+            WireWave { freq: 0.038, phase: 1.73, swerve_flip: false },
+        ];
+        apply_underpass_swerves(&mut dest_wires, &dest_ports, &dest_waves, 6.5);
         let dest_exempt =
             compute_shared_port_exemptions(&dest_wires, &dest_ports, PORT_FORK_CLEAR_RADIUS);
         for (idx, w) in dest_wires.iter().enumerate() {
             let total = w.last().map_or(0.0, |p| p.arc_len);
             let funnel_cut = w.iter().filter(|pt| total - pt.arc_len <= 35.0).any(|pt| {
                 let (cut, _) =
-                    classify_wire_bridge(&dest_wires, &dest_exempt, idx, *pt, 6.5 * 6.5, 9.0);
+                    classify_wire_bridge(&dest_wires, &dest_exempt, &dest_waves, idx, *pt, radii);
                 cut
             });
             assert!(!funnel_cut, "wire {idx} severed inside shared destination port funnel");
@@ -2789,7 +2873,13 @@ mod tests {
             WirePorts { origin: 2, dest: Some(2) },
         ];
 
-        apply_underpass_swerves(&mut wires, &ports, 6.5);
+        let waves = [
+            WireWave { freq: 0.038, phase: 0.0, swerve_flip: false },
+            WireWave { freq: 0.038, phase: 1.73, swerve_flip: false },
+            WireWave { freq: 0.038, phase: 3.46, swerve_flip: false },
+        ];
+
+        apply_underpass_swerves(&mut wires, &ports, &waves, 6.5);
         let swerved0 = wires.first().unwrap();
 
         let dy_at = |target_x: f32| -> f32 {
@@ -2815,6 +2905,78 @@ mod tests {
         assert!(
             dy_before * dy_after < 0.0 && (dy_before + dy_after).abs() < 0.45,
             "dipole lobes asymmetric around crossing center: before={dy_before}, after={dy_after}",
+        );
+    }
+
+    #[test]
+    fn sample_wire_waves_randomizes_bridge_polarity_and_separates_phases() {
+        let mut rng = rand::rng();
+        let mut wire0_over_wire1 = 0usize;
+        let mut flip_true_count = 0usize;
+        const TRIALS: usize = 200;
+
+        for _ in 0..TRIALS {
+            let waves = sample_wire_waves(8, &mut rng);
+            assert_eq!(waves.len(), 8);
+
+            // Every pair within a challenge maintains distinct phase separation on the circle.
+            for (i, wi) in waves.iter().enumerate() {
+                if wi.swerve_flip {
+                    flip_true_count += 1;
+                }
+                for wj in waves.iter().skip(i + 1) {
+                    let diff = (wi.phase - wj.phase).abs().rem_euclid(2.0 * PI);
+                    let circ_dist = diff.min(2.0 * PI - diff);
+                    assert!(
+                        circ_dist >= 0.35,
+                        "wire phases collided within challenge: {circ_dist} rad",
+                    );
+                }
+            }
+
+            if wire_elevation_at(&waves, 0, 180.0) > wire_elevation_at(&waves, 1, 180.0) {
+                wire0_over_wire1 += 1;
+            }
+        }
+
+        assert!(
+            (60..=140).contains(&wire0_over_wire1),
+            "expected ~50/50 over/under polarity across challenges, got {wire0_over_wire1}/{TRIALS}",
+        );
+        assert!(
+            (400..=1200).contains(&flip_true_count),
+            "expected randomized swerve_flip bits, got {flip_true_count}/1600",
+        );
+    }
+
+    #[test]
+    fn decoy_arc_step_visible_varies_outer_arms_across_dash_phases() {
+        let halo_sq = 10.5 * 10.5;
+        let lock_sq = 16.0 * 16.0;
+
+        // Inside halo is always hidden; inside solid collar is always visible across all phases.
+        for p in 0..34 {
+            let phase = p as f32;
+            assert!(!decoy_arc_step_visible(8.0 * 8.0, halo_sq, lock_sq, 16.0, phase));
+            assert!(decoy_arc_step_visible(13.0 * 13.0, halo_sq, lock_sq, 11.0, phase));
+        }
+
+        // Outer negative arm (r = 24, step = -24 -> arc_s = 0) and outer positive arm (r = 18, step = 18 -> arc_s = 42)
+        // both toggle on and off across random dash phases.
+        let neg_on_count = (0..34)
+            .filter(|&p| decoy_arc_step_visible(24.0 * 24.0, halo_sq, lock_sq, 0.0, p as f32))
+            .count();
+        let pos_on_count = (0..34)
+            .filter(|&p| decoy_arc_step_visible(18.0 * 18.0, halo_sq, lock_sq, 42.0, p as f32))
+            .count();
+
+        assert!(
+            (15..=30).contains(&neg_on_count),
+            "outer negative decoy arm failed to vary with phase: {neg_on_count}/34",
+        );
+        assert!(
+            (15..=30).contains(&pos_on_count),
+            "outer positive decoy arm failed to vary with phase: {pos_on_count}/34",
         );
     }
 }
