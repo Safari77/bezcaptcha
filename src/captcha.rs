@@ -1254,49 +1254,109 @@ fn apply_underpass_swerves(
     let port_exemptions = compute_shared_port_exemptions(all_wires, wire_ports, clear_radius);
     let n = all_wires.len();
 
+    let wire_bboxes: Vec<(f32, f32, f32, f32)> = all_wires
+        .iter()
+        .map(|w| {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for pt in w {
+                min_x = min_x.min(pt.x);
+                max_x = max_x.max(pt.x);
+                min_y = min_y.min(pt.y);
+                max_y = max_y.max(pt.y);
+            }
+            (min_x - cut_radius, max_x + cut_radius, min_y - cut_radius, max_y + cut_radius)
+        })
+        .collect();
+
     let mut swerve_centers: Vec<(usize, f32, f32)> = Vec::new();
+    let mut wire_candidates: Vec<(f32, f32)> = Vec::with_capacity(8);
 
     for (i, wire) in all_wires.iter().enumerate() {
-        let mut last_recorded_s = -1000.0;
-        for pt in wire {
-            if pt.arc_len - last_recorded_s < min_swerve_sep {
+        wire_candidates.clear();
+
+        for (j, other_wire) in all_wires.iter().enumerate() {
+            if i == j || other_wire.is_empty() {
                 continue;
             }
-            for (j, other_wire) in all_wires.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                let pair_ij = port_exemptions.get(i * n + j).copied().unwrap_or_default();
-                if pair_ij.contains(pt.arc_len) {
-                    continue;
-                }
-                let pair_ji = port_exemptions.get(j * n + i).copied().unwrap_or_default();
+            let &(other_min_x, other_max_x, other_min_y, other_max_y) = wire_bboxes
+                .get(j)
+                .unwrap_or(&(f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY));
+            let pair_ij = port_exemptions.get(i * n + j).copied().unwrap_or_default();
+            let pair_ji = port_exemptions.get(j * n + i).copied().unwrap_or_default();
 
-                let mut crossing_cos: Option<f32> = None;
-                for other_pt in other_wire.iter().step_by(2) {
+            // Track closest approach (min_d2, best_s, best_signed_amp) across each contiguous cut disk.
+            let mut active_segment: Option<(f32, f32, f32)> = None;
+
+            for pt in wire {
+                if pair_ij.contains(pt.arc_len)
+                    || pt.x < other_min_x
+                    || pt.x > other_max_x
+                    || pt.y < other_min_y
+                    || pt.y > other_max_y
+                {
+                    if let Some((_, best_s, best_amp)) = active_segment.take()
+                        && best_amp.abs() > 0.0
+                    {
+                        wire_candidates.push((best_s, best_amp));
+                    }
+                    continue;
+                }
+
+                let mut closest: Option<(f32, &SamplePoint)> = None;
+                for other_pt in other_wire {
                     if (pt.x - other_pt.x).abs() >= cut_radius
                         || (pt.y - other_pt.y).abs() >= cut_radius
                         || pair_ji.contains(other_pt.arc_len)
                     {
                         continue;
                     }
-                    if dist_sq(pt.x, pt.y, other_pt.x, other_pt.y) < cut_radius_sq {
-                        let mid_x = 0.5 * (pt.x + other_pt.x);
-                        if wire_elevation(i, mid_x) < wire_elevation(j, mid_x) {
-                            crossing_cos = Some((pt.nx * other_pt.nx + pt.ny * other_pt.ny).abs());
-                            break;
+                    let d2 = dist_sq(pt.x, pt.y, other_pt.x, other_pt.y);
+                    if d2 < cut_radius_sq && closest.is_none_or(|(best_d2, _)| d2 < best_d2) {
+                        closest = Some((d2, other_pt));
+                    }
+                }
+
+                if let Some((d2, other_pt)) = closest {
+                    let mid_x = 0.5 * (pt.x + other_pt.x);
+                    if wire_elevation(i, mid_x) < wire_elevation(j, mid_x) {
+                        let cos_ang = (pt.nx * other_pt.nx + pt.ny * other_pt.ny).abs();
+                        let sin_sq = (1.0 - cos_ang * cos_ang).clamp(0.0, 1.0);
+                        let signed_amp = if sin_sq > 0.25 {
+                            let sign = if (i + j).is_multiple_of(2) { 1.0 } else { -1.0 };
+                            sign * MAX_SWERVE_AMP * sin_sq
+                        } else {
+                            0.0
+                        };
+                        if active_segment.is_none_or(|(min_d2, _, _)| d2 < min_d2) {
+                            active_segment = Some((d2, pt.arc_len, signed_amp));
                         }
+                        continue;
                     }
                 }
-                if let Some(cos_ang) = crossing_cos {
-                    let sin_sq = (1.0 - cos_ang * cos_ang).clamp(0.0, 1.0);
-                    if sin_sq > 0.25 {
-                        let sign = if (i + j).is_multiple_of(2) { 1.0 } else { -1.0 };
-                        swerve_centers.push((i, pt.arc_len, sign * MAX_SWERVE_AMP * sin_sq));
-                        last_recorded_s = pt.arc_len;
-                    }
-                    break;
+
+                if let Some((_, best_s, best_amp)) = active_segment.take()
+                    && best_amp.abs() > 0.0
+                {
+                    wire_candidates.push((best_s, best_amp));
                 }
+            }
+
+            if let Some((_, best_s, best_amp)) = active_segment.take()
+                && best_amp.abs() > 0.0
+            {
+                wire_candidates.push((best_s, best_amp));
+            }
+        }
+
+        wire_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut last_recorded_s = -1000.0_f32;
+        for (s_center, signed_amp) in wire_candidates.drain(..) {
+            if s_center - last_recorded_s >= min_swerve_sep {
+                swerve_centers.push((i, s_center, signed_amp));
+                last_recorded_s = s_center;
             }
         }
     }
@@ -2693,6 +2753,68 @@ mod tests {
         assert!(
             ok_three_way && penalty_three_way == 0.0,
             "clean 3-way shared origin fork penalized: ok={ok_three_way}, penalty={penalty_three_way}",
+        );
+    }
+
+    #[test]
+    fn apply_underpass_swerves_centers_dipole_on_intersection_and_ignores_shallow_mask() {
+        // At x = 120.0, wire_elevation(0, 120) < wire_elevation(1, 120) < wire_elevation(2, 120).
+        // Wire 0 runs straight along y = 135; Wire 1 grazes at ~10 deg (sin^2 <= 0.25);
+        // Wire 2 crosses vertically at x = 120 (sin^2 == 1.0).
+        let wire0 = sample_pristine_bezier(CubicBezier {
+            p0: (32.0, 135.0),
+            p1: (164.0, 135.0),
+            p2: (296.0, 135.0),
+            p3: (428.0, 135.0),
+        });
+        let slope_10deg = 10.0_f32.to_radians().tan();
+        let wire1 = sample_pristine_bezier(CubicBezier {
+            p0: (32.0, 135.0 - 88.0 * slope_10deg),
+            p1: (164.0, 135.0 + 44.0 * slope_10deg),
+            p2: (296.0, 135.0 + 176.0 * slope_10deg),
+            p3: (428.0, 135.0 + 308.0 * slope_10deg),
+        });
+        let wire2 = sample_pristine_bezier(CubicBezier {
+            p0: (120.0, 35.0),
+            p1: (120.0, 100.0),
+            p2: (120.0, 170.0),
+            p3: (120.0, 235.0),
+        });
+
+        let orig_wire0 = wire0.clone();
+        let mut wires = vec![wire0, wire1, wire2];
+        let ports = [
+            WirePorts { origin: 0, dest: Some(0) },
+            WirePorts { origin: 1, dest: Some(1) },
+            WirePorts { origin: 2, dest: Some(2) },
+        ];
+
+        apply_underpass_swerves(&mut wires, &ports, 6.5);
+        let swerved0 = wires.first().unwrap();
+
+        let dy_at = |target_x: f32| -> f32 {
+            orig_wire0
+                .iter()
+                .zip(swerved0.iter())
+                .min_by(|(a, _), (b, _)| (a.x - target_x).abs().total_cmp(&(b.x - target_x).abs()))
+                .map_or(0.0, |(_, sw)| sw.y - 135.0)
+        };
+
+        let dy_center = dy_at(120.0);
+        let dy_before = dy_at(114.0);
+        let dy_after = dy_at(126.0);
+
+        assert!(
+            dy_center.abs() < 0.35,
+            "dipole node shifted away from crossing center: dy_center={dy_center}",
+        );
+        assert!(
+            dy_before.abs() > 2.0 && dy_after.abs() > 2.0,
+            "steep crossing masked or under-deflected: before={dy_before}, after={dy_after}",
+        );
+        assert!(
+            dy_before * dy_after < 0.0 && (dy_before + dy_after).abs() < 0.45,
+            "dipole lobes asymmetric around crossing center: before={dy_before}, after={dy_after}",
         );
     }
 }
